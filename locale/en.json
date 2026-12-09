@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Task popup",
-    "description": "A per-turn task list above the composer with the total task count and each task's status; it remains after the turn for review and is replaced at the next request, and a confirmation dialog offers suggested choices plus a custom answer."
-  }
-}
