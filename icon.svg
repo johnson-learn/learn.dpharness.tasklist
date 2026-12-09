@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" role="img" aria-label="Task popup">
+  <rect x="4.5" y="3.5" width="18" height="24" rx="3.5" fill="#2f6fed"/>
+  <path d="M9 11.5h9M9 16h9M9 20.5h5.5" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+  <path d="M19.5 19.5h7.8a4.7 4.7 0 0 1 4.7 4.7v1.6a4.7 4.7 0 0 1-4.7 4.7h-1.1l-3 3v-3h-3.7a4.7 4.7 0 0 1-4.7-4.7v-1.6a4.7 4.7 0 0 1 4.7-4.7Z" fill="#ffd166"/>
+  <path d="m22.5 25.3 2 2 4-4.6" fill="none" stroke="#1f3f7a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
