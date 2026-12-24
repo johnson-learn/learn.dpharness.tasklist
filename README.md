@@ -2,6 +2,8 @@
 
 每次请求（turn）只显示**本次请求的任务列表**，直接显示在输入框上方：标题显示任务总数，下面每个任务一行，显示当前状态。**新请求开始清空上一轮任务并新建；本轮结束后列表保留供查看**；正常结束时收尾当前进行中的子任务，报错/中断时标为已取消；不同会话窗口彼此独立。不需要左侧栏入口，也不需要打开额外弹窗。
 
+任务不是最终报告，而是**智能体的外部自我状态**：每个子任务带完成标准（doneWhen）和证据（evidence）；每次工具结果后会注入一条自状态提示（当前子任务、完成标准、已有证据、上次自检、是否逾期）；完成子任务必须调用 `check` 并给出证据，不能只翻状态。
+
 需要用户确认时，才弹出确认框，给出若干建议选项，并支持用户自行填写处理意见。
 
 ## 使用
@@ -13,6 +15,8 @@
    - 任务行左侧的展开按钮可查看子任务步骤；建议 3–7 个，既体现工作思路，也是可执行步骤
    - 任务/子任务**开始时标为进行中，完成时标为已完成**；报错/中断时当前步骤标为已取消；列表区分“待开始 / 进行中 / 已完成 / 已取消”
    - 完成一个子任务时，下一个待开始子任务自动变为进行中
+   - 任务条会显示“当前子任务：标题 · 完成标准：…”；展开子任务可看到完成标准、证据、以及“轮末自动完成”标记
+   - 智能体每完成一步应调用 `check`，带 `status: "completed"` 和 `evidence`；没有证据的完成会被拒绝
    - 新增/删除子任务或勾选完成，会在约 1 秒内同步到任务列表；接口失败时显示错误和重试
    - 正常会话结束时，当前进行中的子任务收尾为已完成；报错/中断时标为已取消；列表保留供查看
 2. 任务由智能体通过 `task_window` 工具维护；你可以在对话中直接让智能体创建、更新或完成任务。
@@ -22,12 +26,13 @@
    - 暂缓处理
    - 取消任务
    - 自行填写
-4. 子任务完成/取消后，任务状态由智能体立即更新，输入框上方的列表同步变化。
+4. 子任务完成/取消后，任务状态由智能体立即更新，输入框上方的列表同步变化；页面无需刷新（轮询约 1 秒）。
 
 ## 所有会话的常驻行为
 
-- **系统提示注入**：Host 半注册 `systemPrompt.section`，后续所有 Agent 会话都会收到「任务弹窗纪律」：每个新要求先 `task_window list`，创建/更新任务并标 `in_progress`；每完成一步立即更新，不最后批量补。任务列表按轮次保留到下一次请求开始；正常结束收尾当前步骤，报错/中断标为已取消。多步任务拆成约 3–7 个可执行子任务，避免过粗或过细；新增/删除子任务或完成子任务时立即同步；完成一个子任务后下一个待开始子任务自动进入进行中。任务/子任务开始时标进行中，完成时标已完成，不等到任务或轮次结束才批量更新。
-- **输入框上方任务列表**：`conversation.input.dock` 中显示完整任务列表、任务总数和每个任务的状态；待确认任务带“确认”按钮；每个 composer 使用独立 store，不会被其他会话覆盖。
+- **系统提示注入**：Host 半注册 `systemPrompt.section`，后续所有 Agent 会话都会收到「任务弹窗协议」：每个新要求先 `task_window list`，创建 3–7 个带 `doneWhen` 的子任务；每次工具结果后读取注入的自状态提示；完成子任务必须用 `check` 带 `evidence`，不最后批量补；计划变更立即增删子任务。任务列表按轮次保留到下一次请求开始；正常结束收尾当前步骤并标 `autoFinalized`，报错/中断标为已取消。
+- **输入框上方任务列表**：`conversation.input.dock` 中显示完整任务列表、任务总数和每个任务的状态；当前子任务、完成标准、证据、轮末自动完成标记会显示在任务条/子任务行；待确认任务带“确认”按钮；每个 composer 使用独立 store，不会被其他会话覆盖。
+- **自我状态注入**：每次非 `task_window` 工具结果后，Host 通过 `tools/post-execute` 的 `additionalContexts` 注入一条 `form: "notice"` 的自状态提示；它不会作为用户输入进入输入队列。`task_window` 操作会重置“自检后工具调用次数”。这不是强制门禁；逾期 8 次会显示 `SELF-CHECK OVERDUE`，仍由模型决定是否更新。
 - **交互弹窗**：需要用户决策时，智能体调用 `request_confirmation`；确认弹窗给出建议选项 + 自填；用户确认后智能体用 `list` 读取 `task.confirmation`。
 - 任务数据按轮次临时存在：本轮结束后保留供查看；下一次新请求开始时清空并新建；不同会话窗口彼此独立；删除会话时会清理对应任务。
 
@@ -36,16 +41,17 @@
 Host 半注册了 `task_window` 工具，智能体可以：
 
 - `list`：读取当前轮任务列表
-- `create`：在当前轮创建任务（可带子任务）
-- `update_task`：修改标题、备注、优先级、是否需要确认
-- `add_subtask` / `remove_subtask` / `toggle_subtask` / `set_subtask_status`：维护子任务并自动推进状态；新增/删除/开始/完成会立即反映到列表
+- `create`：在当前轮创建任务（可带子任务；对象子任务支持 `title`/`doneWhen`；有子任务时默认 `in_progress` 并自动开始第一个）
+- `update_task`：修改标题、备注、优先级、是否需要确认；配合 `subtaskId` / `doneWhen` 给已有子任务补完成标准
+- `add_subtask` / `remove_subtask` / `toggle_subtask` / `set_subtask_status`：维护子任务并自动推进状态；完成现在必须带 `evidence`
+- `check`：结构化自检。`status: "completed"` 必须带 `evidence`，完成后自动接续下一个子任务；`status: "in_progress"` 记录 `evidence`、`nextAction` 和 `planChange`，并重置自检计数
 - `request_confirmation`：把任务标记为需要用户确认（全部子任务完成后会弹出确认框）
 - 用户在弹窗中完成确认；智能体用 `list` 读取 `task.confirmation`，不要自行调用确认
 - `set_status`：手动设置状态
 - `delete`：删除任务
 - `seed_demo`：在当前轮任务列表为空时加载示例任务
 
-确认操作本身面向用户：确认弹窗由插件提供，智能体应使用 `request_confirmation` 发起请求，再通过 `list` 读取用户的确认结果。
+确认操作本身面向用户：确认弹窗由插件提供，智能体应使用 `request_confirmation` 发起请求，再通过 `list` 读取用户的确认结果。已知限制：`turn/start` 会清空上一轮任务，因此确认结果目前不能跨轮保留；关键决策建议使用 `ask_user_question`，或先修确认 handoff。
 
 ## 数据与限制
 
@@ -53,6 +59,7 @@ Host 半注册了 `task_window` 工具，智能体可以：
 - 确认弹窗使用 DSH 的 `shell.overlay` 全局悬浮层；即使用户不在输入框附近，新的待确认任务也会弹出。
 - 状态/操作接口拒绝跨站请求（`Sec-Fetch-Site: cross-site` 或 Origin 与 Host 不一致）；DSH WebView 不发送 Sec-Fetch 头时仍允许正常同源读取；确认仍由用户操作。
 - 本插件借鉴了 `task_tracking_skill` 的“完成一项、更新一项”的任务跟踪纪律，但**没有修改**该 skill 或任何现有 skill。
+- 插件不能保证模型“有自我意识”或如实完成；它只保证状态可见、完成必须有证据、遗漏可审计。关键任务仍建议用户或独立验证器确认。
 - 关闭插件后，任务数据仍保留在本机；重新启用即可继续使用。
 
 ## 显示方式
@@ -69,12 +76,12 @@ Host 半注册了 `task_window` 工具，智能体可以：
 3. 安装后在插件列表确认「任务弹窗」已启用；刷新一次 Web 界面，会话输入框上方应出现任务列表。
 4. 不需要运行 `pnpm install`、不需要 `node_modules`、不需要构建；但本地安装是**链接到该目录**，安装后不要移动或删除这个目录。
 5. 任务数据保存在目标机器的 DSH profile 数据目录（优先 `DSH_PROFILE_DIR/plugin-data/task-window-popup/`，回退 `~/.dsh/task-window-popup/`），不会跨机同步。任务按轮次保留/清空，通常不需要迁移旧数据。
-6. 本插件在 DSH 0.2.2-rc.5 的桌面 profile 验证；`package.json` 声明 `dshCompatibility: 0.2.2-rc.5` 和 Node `>=20`。目标机器需要支持 `systemPrompt`、`webServer`、`tools`、`session/event`、`session/disposed` 以及 `conversation.input.dock` 插槽。版本差异较大时先确认这些接口。
+6. 本插件在 DSH 0.2.2-rc.5 的桌面 profile 验证；`package.json` 声明 `dshCompatibility: 0.2.2-rc.5` 和 Node `>=20`。目标机器需要支持 `systemPrompt`、`webServer`、`tools`、`tools/post-execute`、`session/event`、`session/disposed` 以及 `conversation.input.dock` 插槽。版本差异较大时先确认这些接口。
 7. 这是独立 bundle，不需要复制 `task_tracking_skill`，也没有修改该 skill。
 
 ## 交付验收
 
-- 版本：v0.2.2
+- 版本：v0.2.3
 - 详细验收结果、PASS/FAIL 与残余风险见 [DELIVERY_CHECK.md](./DELIVERY_CHECK.md)
 - 交付包：`task-window-popup.zip`；外部校验和：`task-window-popup.zip.sha256`
 

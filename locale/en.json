@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Task popup",
-    "description": "A per-turn task list above the composer with the total task count and each task's status; it remains after the turn for review and is replaced at the next request, and a confirmation dialog offers suggested choices plus a custom answer."
+    "description": "A per-turn task list above the composer with the active subtask, doneWhen, evidence, and status; a self-state notice follows each tool result, completion requires evidence, and the list remains for review until the next request."
   }
 }

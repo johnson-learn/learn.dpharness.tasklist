@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-window-popup",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -8,7 +8,7 @@
     "node": ">=20"
   },
   "dshCompatibility": "0.2.2-rc.5",
-  "description": "A per-turn task list above the composer showing the total task count and each task's status; it remains after the turn for review and is replaced at the next request, with a confirmation dialog that offers suggested choices plus a custom answer.",
+  "description": "A per-turn task list above the composer with a persistent self-state: active subtask, doneWhen, evidence, and a check action. It injects a self-state notice after each tool result, requires evidence for completion, and remains portable with no npm dependencies.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

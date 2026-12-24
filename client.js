@@ -23,6 +23,11 @@ window.__ModuleLoader__.load({
       statusAwaiting: '待确认',
       confirmTask: '确认',
       subtaskProgress: '子任务',
+      activeSubtask: '当前子任务',
+      doneWhen: '完成标准',
+      evidence: '证据',
+      autoFinalized: '轮末自动完成',
+      notSpecified: '未填写',
       errorGeneric: '操作失败，请重试。',
       confirmTitle: '任务确认',
       confirmSubtitle: '请选择一个建议选项，或自行填写处理意见。',
@@ -60,6 +65,11 @@ window.__ModuleLoader__.load({
       statusAwaiting: 'Awaiting',
       confirmTask: 'Confirm',
       subtaskProgress: 'Subtasks',
+      activeSubtask: 'Active subtask',
+      doneWhen: 'Done when',
+      evidence: 'Evidence',
+      autoFinalized: 'Auto-finalized',
+      notSpecified: 'Not specified',
       errorGeneric: 'Something went wrong. Please try again.',
       confirmTitle: 'Confirm task',
       confirmSubtitle: 'Choose a suggested option, or write your own answer.',
@@ -261,6 +271,18 @@ window.__ModuleLoader__.load({
   font-weight: 400; color: var(--dsw-alias-label-tertiary);
   text-overflow: ellipsis; white-space: nowrap;
 }
+.twp-inline-active {
+  display: flex; align-items: center; gap: 4px; min-width: 0;
+  padding: 0 0 2px 26px; font-size: 11px; line-height: 16px;
+  color: var(--dsw-alias-label-secondary);
+}
+.twp-inline-active b {
+  flex: none; font-weight: 600; color: var(--dsw-alias-label-tertiary);
+}
+.twp-inline-active span {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.twp-inline-active-meta { flex: none; color: var(--dsw-alias-label-tertiary); }
 .twp-inline-chevron { display: grid; flex: none; place-items: center; color: var(--dsw-alias-label-tertiary); }
 .twp-inline-list {
   display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0;
@@ -283,8 +305,12 @@ window.__ModuleLoader__.load({
 .twp-inline-expand-spacer { width: 16px; height: 16px; flex: none; }
 .twp-inline-subs { display: flex; flex-direction: column; gap: 4px; padding: 2px 0 2px 26px; }
 .twp-inline-sub {
-  display: flex; align-items: center; gap: 6px; min-width: 0;
+  display: flex; align-items: flex-start; gap: 6px; min-width: 0;
   font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary);
+}
+.twp-inline-sub-body {
+  display: flex; flex: 1 1 auto; flex-direction: column; gap: 1px;
+  min-width: 0;
 }
 .twp-inline-sub-completed { color: var(--dsw-alias-label-tertiary); }
 .twp-inline-sub-completed .twp-inline-sub-title { text-decoration: line-through; }
@@ -303,8 +329,16 @@ window.__ModuleLoader__.load({
 .twp-inline-sub-completed .twp-inline-sub-status { color: var(--dsw-alias-state-success-primary); }
 .twp-inline-sub-cancelled .twp-inline-sub-status { color: var(--dsw-alias-state-error-primary); }
 .twp-inline-sub-title {
-  flex: 1 1 auto; min-width: 0; overflow: hidden;
+  flex: 0 1 auto; min-width: 0; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap;
+}
+.twp-inline-sub-meta {
+  min-width: 0; overflow: hidden; font-size: 10px; line-height: 14px;
+  color: var(--dsw-alias-label-tertiary); text-overflow: ellipsis; white-space: nowrap;
+}
+.twp-inline-sub-auto {
+  flex: none; font-size: 10px; line-height: 14px;
+  color: var(--dsw-alias-state-warn-primary);
 }
 .twp-inline-dot { display: grid; flex: none; place-items: center; width: 16px; height: 16px; }
 .twp-inline-dot::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); }
@@ -762,6 +796,17 @@ window.__ModuleLoader__.load({
       if (activeCount > 0) summaryParts.push(t('statusInProgress') + ' ' + activeCount)
       if (pendingCount > 0) summaryParts.push(t('statusPending') + ' ' + pendingCount)
       if (awaiting.size > 0) summaryParts.push(t('statusAwaiting') + ' ' + awaiting.size)
+      const activeTask = sorted.find((task) => {
+        const subtasks = Array.isArray(task.subtasks) ? task.subtasks : []
+        return (
+          !awaiting.has(task.id) &&
+          task.status === 'in_progress' &&
+          subtasks.some((sub) => sub.status === 'in_progress')
+        )
+      })
+      const activeSub = activeTask
+        ? activeTask.subtasks.find((sub) => sub.status === 'in_progress')
+        : null
 
       const toggleTask = (taskId) => {
         setExpandedTasks((current) => {
@@ -843,6 +888,25 @@ window.__ModuleLoader__.load({
               : null,
             h('span', { className: 'twp-inline-chevron' }, h(Chevron, { collapsed })),
           ),
+          activeSub
+            ? h(
+                'div',
+                { className: 'twp-inline-active' },
+                h('b', null, t('activeSubtask') + '：'),
+                h('span', { title: activeSub.title }, activeSub.title),
+                activeSub.doneWhen
+                  ? h(
+                      'span',
+                      { className: 'twp-inline-active-meta', title: activeSub.doneWhen },
+                      ' · ' + t('doneWhen') + '：' + activeSub.doneWhen,
+                    )
+                  : h(
+                      'span',
+                      { className: 'twp-inline-active-meta' },
+                      ' · ' + t('doneWhen') + '：' + t('notSpecified'),
+                    ),
+              )
+            : null,
           !collapsed
             ? h(
                 React.Fragment,
@@ -956,9 +1020,37 @@ window.__ModuleLoader__.load({
                                         : '○',
                                 ),
                                 h(
-                                  'span',
-                                  { className: 'twp-inline-sub-title', title: sub.title },
-                                  sub.title,
+                                  'div',
+                                  { className: 'twp-inline-sub-body' },
+                                  h(
+                                    'span',
+                                    { className: 'twp-inline-sub-title', title: sub.title },
+                                    sub.title,
+                                  ),
+                                  sub.doneWhen
+                                    ? h(
+                                        'span',
+                                        { className: 'twp-inline-sub-meta', title: sub.doneWhen },
+                                        t('doneWhen') + '：' + sub.doneWhen,
+                                      )
+                                    : null,
+                                  sub.evidence
+                                    ? h(
+                                        'span',
+                                        {
+                                          className: 'twp-inline-sub-meta twp-inline-sub-evidence',
+                                          title: sub.evidence,
+                                        },
+                                        t('evidence') + '：' + sub.evidence,
+                                      )
+                                    : null,
+                                  sub.autoFinalized
+                                    ? h(
+                                        'span',
+                                        { className: 'twp-inline-sub-auto' },
+                                        t('autoFinalized'),
+                                      )
+                                    : null,
                                 ),
                                 h(
                                   'span',
