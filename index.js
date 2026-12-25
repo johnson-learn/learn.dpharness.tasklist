@@ -16,14 +16,16 @@ export const inject = ['tools', 'webServer', 'systemPrompt']
 
 const API_PREFIX = '/task-window-popup/api'
 const TOOL_NAME = 'task_window'
-const STATUSES = ['pending', 'in_progress', 'completed', 'cancelled']
+const STATUSES = ['pending', 'in_progress', 'needs_review', 'completed', 'cancelled']
 const SUBTASK_STATUSES = ['pending', 'in_progress', 'completed', 'cancelled']
 const PRIORITIES = ['high', 'medium', 'low']
 const OPTION_IDS = ['complete', 'continue', 'defer', 'cancel', 'custom']
-const STATE_VERSION = 2
+const STATE_VERSION = 3
 const SELF_STATE_SOURCE_KIND = 'task-window-popup'
 const SELF_STATE_OVERDUE_CALLS = 8
 const SELF_STATE_SUMMARY = 'Task self-state'
+const SCHEDULED_NOTES_PREFIX = '[scheduled-run'
+const SCHEDULED_MIN_SUBTASKS = 3
 
 function resolveDataDir() {
   if (process.env.DSH_PROFILE_DIR) {
@@ -55,6 +57,12 @@ function seedTasks(sessionId = null) {
   const make = (offset, title, notes, priority, status, requiresConfirmation, subtasks) => ({
     id: newId('task'),
     sessionId,
+    kind: 'manual',
+    scheduleId: '',
+    occurrenceAt: '',
+    runCount: 1,
+    history: [],
+    reviewRequired: false,
     title,
     notes,
     priority,
@@ -99,6 +107,43 @@ function seedTasks(sessionId = null) {
   ]
 }
 
+function scheduleIdFromNotes(notes) {
+  if (typeof notes !== 'string') return ''
+  const match = notes.match(/^\[scheduled-run:([^\]]+)\]$/)
+  return match === null ? '' : match[1]
+}
+
+function normalizeHistoryRun(raw) {
+  if (raw === null || typeof raw !== 'object') return null
+  const subtasks = Array.isArray(raw.subtasks)
+    ? raw.subtasks
+        .map((sub) => {
+          if (sub === null || typeof sub !== 'object' || typeof sub.title !== 'string' || sub.title.trim() === '') {
+            return null
+          }
+          const status = SUBTASK_STATUSES.includes(sub.status)
+            ? sub.status
+            : sub.done === true
+              ? 'completed'
+              : 'pending'
+          return {
+            title: sub.title.trim(),
+            status,
+            evidence: typeof sub.evidence === 'string' ? sub.evidence.trim() : '',
+            autoFinalized: sub.autoFinalized === true,
+          }
+        })
+        .filter(Boolean)
+    : []
+  return {
+    occurrenceAt: typeof raw.occurrenceAt === 'string' ? raw.occurrenceAt : '',
+    status: STATUSES.includes(raw.status) ? raw.status : 'completed',
+    reviewRequired: raw.reviewRequired === true || subtasks.some((sub) => sub.autoFinalized === true),
+    updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : nowMs(),
+    subtasks,
+  }
+}
+
 function normalizeTask(raw) {
   if (raw === null || typeof raw !== 'object' || typeof raw.title !== 'string' || raw.title.trim() === '') return null
   const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : nowMs()
@@ -137,11 +182,27 @@ function normalizeTask(raw) {
           at: Number.isFinite(Number(raw.confirmation.at)) ? Number(raw.confirmation.at) : updatedAt,
         }
       : null
+  const notes = typeof raw.notes === 'string' ? raw.notes : ''
+  const scheduleId =
+    typeof raw.scheduleId === 'string' && raw.scheduleId !== ''
+      ? raw.scheduleId
+      : scheduleIdFromNotes(notes)
+  const kind = raw.kind === 'scheduled' || scheduleId !== '' ? 'scheduled' : 'manual'
   return {
     id: typeof raw.id === 'string' && raw.id !== '' ? raw.id : newId('task'),
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId !== '' ? raw.sessionId : null,
+    kind,
+    scheduleId,
+    occurrenceAt: typeof raw.occurrenceAt === 'string' ? raw.occurrenceAt : '',
+    runCount: Number.isFinite(Number(raw.runCount)) && Number(raw.runCount) >= 1
+      ? Math.floor(Number(raw.runCount))
+      : 1,
+    history: Array.isArray(raw.history)
+      ? raw.history.map(normalizeHistoryRun).filter(Boolean).slice(-10)
+      : [],
+    reviewRequired: raw.reviewRequired === true,
     title: raw.title.trim(),
-    notes: typeof raw.notes === 'string' ? raw.notes : '',
+    notes,
     priority: PRIORITIES.includes(raw.priority) ? raw.priority : 'medium',
     status: STATUSES.includes(raw.status) ? raw.status : 'pending',
     requiresConfirmation: raw.requiresConfirmation === true,
@@ -213,6 +274,7 @@ function isAwaitingConfirmation(task) {
     task.requiresConfirmation &&
     task.confirmation === null &&
     task.status !== 'cancelled' &&
+    task.status !== 'needs_review' &&
     allSubtasksDone(task)
   )
 }
@@ -228,13 +290,23 @@ function applyDerivedStatus(task) {
   const completed = task.subtasks.filter((sub) => sub.status === 'completed').length
   const active = task.subtasks.filter((sub) => sub.status === 'in_progress').length
   if (completed === total) {
-    task.status = task.requiresConfirmation && task.confirmation === null ? 'in_progress' : 'completed'
+    task.status = task.reviewRequired
+      ? 'needs_review'
+      : task.requiresConfirmation && task.confirmation === null
+        ? 'in_progress'
+        : 'completed'
   } else if (active > 0 || completed > 0 || task.status === 'in_progress') {
     task.status = 'in_progress'
   } else {
     task.status = 'pending'
   }
   return task
+}
+
+function refreshReviewRequired(task) {
+  task.reviewRequired = task.subtasks.some((sub) => sub.autoFinalized === true)
+  if (task.reviewRequired && task.status === 'completed') task.status = 'needs_review'
+  return task.reviewRequired
 }
 
 function ensureActiveSubtask(task) {
@@ -300,21 +372,35 @@ function checkpointText(task) {
 }
 
 function selfStateText(task, active) {
-  const index = task.subtasks.indexOf(active) + 1
   const now = nowMs()
   const age = !task.lastSelfCheckAt
     ? 'never'
     : `${Math.max(0, Math.round((now - task.lastSelfCheckAt) / 1000))}s ago`
   const overdue = task.callsSinceCheck >= SELF_STATE_OVERDUE_CALLS
-  return [
+  const lines = [
     `Task self-state: ${clipText(task.title, 100)}`,
-    `Current: ${index}/${task.subtasks.length} "${clipText(active.title, 100)}"`,
-    `Done when: ${clipText(active.doneWhen || 'not specified', 160)}`,
-    `Evidence: ${clipText(active.evidence || 'none yet', 160)}`,
+  ]
+  if (active === null || active === undefined) {
+    lines.push('Current: no subtask planned')
+    lines.push(`Plan: ${task.subtasks.length} subtask(s)${task.kind === 'scheduled' ? `; scheduled runs need at least ${SCHEDULED_MIN_SUBTASKS}` : ''}`)
+  } else {
+    const index = task.subtasks.indexOf(active) + 1
+    lines.push(`Current: ${index}/${task.subtasks.length} "${clipText(active.title, 100)}"`)
+    lines.push(`Done when: ${clipText(active.doneWhen || 'not specified', 160)}`)
+    lines.push(`Evidence: ${clipText(active.evidence || 'none yet', 160)}`)
+  }
+  lines.push(
     `Last self-check: ${age} · ${task.callsSinceCheck} tool call(s) since check${overdue ? ' · SELF-CHECK OVERDUE' : ''}`,
     `Next action: ${clipText(task.nextAction || 'continue the current subtask', 120)}`,
-    'If the current subtask is complete, call task_window check with status "completed" and evidence before starting anything else. If the plan changed, update subtasks immediately.',
-  ].join('\n')
+  )
+  if (task.kind === 'scheduled' && task.subtasks.length < SCHEDULED_MIN_SUBTASKS) {
+    lines.push(`PLAN INCOMPLETE: add at least ${SCHEDULED_MIN_SUBTASKS} subtasks with doneWhen before doing more work.`)
+  }
+  if (task.reviewRequired) {
+    lines.push('REVIEW REQUIRED: this task has auto-finalized or under-planned subtasks; do not call it completed until each is checked with evidence.')
+  }
+  lines.push('If the current subtask is complete, call task_window check with status "completed" and evidence before starting anything else. If the plan changed, update subtasks immediately.')
+  return lines.join('\n')
 }
 
 function selfStateNotice(task, active) {
@@ -336,7 +422,8 @@ function activeTaskForSession(sessionId) {
       touched.sessionId === sessionId &&
       touched.status !== 'completed' &&
       touched.status !== 'cancelled' &&
-      activeSubtask(touched) !== undefined
+      (activeSubtask(touched) !== undefined ||
+        (touched.kind === 'scheduled' && touched.status === 'in_progress'))
     ) return touched
   }
   return state.tasks
@@ -345,7 +432,8 @@ function activeTaskForSession(sessionId) {
         task.sessionId === sessionId &&
         task.status !== 'completed' &&
         task.status !== 'cancelled' &&
-        activeSubtask(task) !== undefined,
+        (activeSubtask(task) !== undefined ||
+          (task.kind === 'scheduled' && task.status === 'in_progress')),
     )
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0]
 }
@@ -359,7 +447,13 @@ function reconcileTurnEnd(sessionId, reasonKind) {
     if (task.status !== 'in_progress' && active === undefined) continue
     if (normal) {
       if (task.subtasks.length === 0) {
-        task.status = 'completed'
+        if (task.kind === 'scheduled') {
+          task.status = 'needs_review'
+          task.reviewRequired = true
+          task.nextAction = 'No subtasks were planned; add 3–7 subtasks with doneWhen on the next run.'
+        } else {
+          task.status = 'completed'
+        }
         task.updatedAt = nowMs()
         changed = true
         continue
@@ -372,7 +466,13 @@ function reconcileTurnEnd(sessionId, reasonKind) {
         active.updatedAt = nowMs()
         changed = true
       }
+      const tooFew = task.kind === 'scheduled' && task.subtasks.length < SCHEDULED_MIN_SUBTASKS
+      task.reviewRequired = task.subtasks.some((sub) => sub.autoFinalized === true) || tooFew
+      if (tooFew) {
+        task.nextAction = `Only ${task.subtasks.length} subtask(s) were planned; scheduled runs need at least ${SCHEDULED_MIN_SUBTASKS}.`
+      }
       applyDerivedStatus(task)
+      if (task.reviewRequired) task.status = 'needs_review'
     } else {
       if (active !== undefined) {
         active.status = 'cancelled'
@@ -382,6 +482,7 @@ function reconcileTurnEnd(sessionId, reasonKind) {
         changed = true
       }
       task.status = 'cancelled'
+      task.reviewRequired = false
     }
     task.updatedAt = nowMs()
     changed = true
@@ -423,32 +524,128 @@ function parseScheduledReminders(text) {
 }
 
 function scheduledTitle(reminder) {
+  const explicit = reminder && typeof reminder.title === 'string' ? reminder.title.trim() : ''
+  if (explicit !== '') return explicit
   const prompt = reminder && typeof reminder.reminder_prompt === 'string' ? reminder.reminder_prompt : ''
   const firstLine = prompt
     .split('\n')
     .map((line) => line.trim())
     .find((line) => line !== '')
-  return firstLine === undefined
-    ? '定时任务'
-    : firstLine.length > 80
-      ? firstLine.slice(0, 77) + '…'
-      : firstLine
+  if (firstLine === undefined) return '定时任务'
+  const withoutIntro = firstLine.replace(/^你是[^。]*。\s*/u, '')
+  const fileMatch = withoutIntro.match(/请更新本地文档[：:]\s*(.+)$/u)
+  if (fileMatch !== null) {
+    const target = fileMatch[1].trim()
+    const base = target.split(/[\\/]/).pop() || target
+    return `更新 ${base.replace(/\.md$/i, '')}`
+  }
+  return clipText(firstLine, 80)
 }
 
-function ensureScheduledTasks(sessionId, text) {
+async function refreshScheduledTitle(ctx, task) {
+  if (task === undefined || task.scheduleId === '') return
+  if (ctx === null || ctx === undefined || typeof ctx.get !== 'function') return
+  let service
+  try {
+    service = ctx.get('schedule')
+  } catch {
+    return
+  }
+  if (service === null || service === undefined || typeof service.view !== 'function') return
+  try {
+    const entry = await service.view({ id: task.scheduleId })
+    if (entry === null || entry === undefined || typeof entry.title !== 'string') return
+    const title = '定时任务：' + entry.title.trim()
+    if (title === '定时任务：' || task.title === title) return
+    const current = findTask(task.id)
+    if (current === undefined || current.occurrenceAt !== task.occurrenceAt) return
+    current.title = title
+    current.updatedAt = nowMs()
+    saveState()
+  } catch {
+    // The schedule service is optional; keep the prompt-derived fallback title.
+  }
+}
+
+function archiveScheduledRun(task) {
+  if (task.occurrenceAt === '' && task.subtasks.length === 0) return
+  const history = Array.isArray(task.history) ? task.history : []
+  history.push({
+    occurrenceAt: task.occurrenceAt,
+    status: task.status,
+    reviewRequired: task.reviewRequired === true,
+    updatedAt: task.updatedAt,
+    subtasks: task.subtasks.map((sub) => ({ ...sub })),
+  })
+  task.history = history.slice(-10)
+}
+
+function resetScheduledRun(task, occurrenceAt, title, now) {
+  archiveScheduledRun(task)
+  task.title = title
+  task.kind = 'scheduled'
+  task.occurrenceAt = occurrenceAt
+  task.runCount = (Number(task.runCount) || 0) + 1
+  task.status = 'in_progress'
+  task.reviewRequired = false
+  task.planRevision = 1
+  task.lastSelfCheckAt = null
+  task.nextAction = ''
+  task.planChange = ''
+  task.callsSinceCheck = 0
+  task.confirmation = null
+  task.subtasks = []
+  task.updatedAt = now
+}
+
+function ensureScheduledTasks(sessionId, text, ctx) {
   const reminders = parseScheduledReminders(text)
   if (reminders.length === 0) reminders.push(null)
   let changed = false
   for (const reminder of reminders) {
     const scheduleId =
       reminder && typeof reminder.schedule_id === 'string' ? reminder.schedule_id : ''
+    const occurrenceAt =
+      reminder && typeof reminder.occurrence_at === 'string' && reminder.occurrence_at !== ''
+        ? reminder.occurrence_at
+        : new Date(nowMs()).toISOString()
     const marker = scheduleId === '' ? '[scheduled-run]' : `[scheduled-run:${scheduleId}]`
-    if (state.tasks.some((task) => task.sessionId === sessionId && task.notes === marker)) continue
+    const existing = state.tasks.find(
+      (task) =>
+        task.sessionId === sessionId &&
+        ((scheduleId !== '' && task.scheduleId === scheduleId) || task.notes === marker),
+    )
     const now = nowMs()
-    state.tasks.push({
+    const title = '定时任务：' + scheduledTitle(reminder)
+    if (existing !== undefined) {
+      if (existing.occurrenceAt === occurrenceAt) {
+        if (existing.title.startsWith('定时任务：你是') || existing.title === '定时任务：') {
+          existing.title = title
+        }
+        existing.notes = marker
+        existing.kind = 'scheduled'
+        if (existing.scheduleId === '') existing.scheduleId = scheduleId
+        if (existing.scheduleId !== '') void refreshScheduledTitle(ctx, existing)
+        continue
+      }
+      resetScheduledRun(existing, occurrenceAt, title, now)
+      existing.notes = marker
+      existing.scheduleId = scheduleId
+      touchTask(sessionId, existing)
+      changed = true
+      if (scheduleId !== '') void refreshScheduledTitle(ctx, existing)
+      continue
+    }
+    const created = {
       id: newId('task'),
       sessionId,
-      title: '定时任务：' + scheduledTitle(reminder),
+      kind: 'scheduled',
+      scheduleId,
+      occurrenceAt,
+      runCount: 1,
+      history: [],
+      reviewRequired: false,
+      title,
       notes: marker,
       priority: 'medium',
       status: 'in_progress',
@@ -462,8 +659,11 @@ function ensureScheduledTasks(sessionId, text) {
       subtasks: [],
       createdAt: now,
       updatedAt: now,
-    })
+    }
+    state.tasks.push(created)
+    touchTask(sessionId, created)
     changed = true
+    if (scheduleId !== '') void refreshScheduledTitle(ctx, created)
   }
   if (changed) saveState()
 }
@@ -493,7 +693,22 @@ function applyAction(action, raw) {
   const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : ''
   const snap = () => snapshot(sessionId)
   const taskId = typeof payload.taskId === 'string' ? payload.taskId : ''
-  const task = taskId === '' ? undefined : findTask(taskId)
+  let task = taskId === '' ? undefined : findTask(taskId)
+  if (task !== undefined && sessionId !== '' && task.sessionId !== sessionId) task = undefined
+  if (task === undefined && taskId === '') {
+    const taskScoped = new Set([
+      'update_task',
+      'add_subtask',
+      'remove_subtask',
+      'toggle_subtask',
+      'set_subtask_status',
+      'check',
+      'request_confirmation',
+      'set_status',
+      'delete',
+    ])
+    if (taskScoped.has(action)) task = activeTaskForSession(sessionId)
+  }
   if (task !== undefined) {
     touchTask(sessionId, task)
     resetSelfCheckCount(task)
@@ -557,6 +772,12 @@ function applyAction(action, raw) {
         const next = {
           id: newId('task'),
           sessionId: sessionId === '' ? null : sessionId,
+          kind: 'manual',
+          scheduleId: '',
+          occurrenceAt: '',
+          runCount: 1,
+          history: [],
+          reviewRequired: false,
           title,
           notes: typeof payload.notes === 'string' ? payload.notes : '',
           priority: PRIORITIES.includes(payload.priority) ? payload.priority : 'medium',
@@ -660,9 +881,19 @@ function applyAction(action, raw) {
         ensureActiveSubtask(target)
         target.updatedAt = now
         saveState()
+        const missingDoneWhen = doneWhen === ''
+          ? ' This subtask has no doneWhen; add an acceptance criterion so completion is checkable.'
+          : ''
+        const planIncomplete = target.kind === 'scheduled' && target.subtasks.length < SCHEDULED_MIN_SUBTASKS
+          ? ` PLAN INCOMPLETE: scheduled runs need at least ${SCHEDULED_MIN_SUBTASKS} subtasks with doneWhen (currently ${target.subtasks.length}).`
+          : ''
         return {
           ...snap(),
-          message: `Added subtask "${title}" to "${target.title}".` + checkpointText(target),
+          message:
+            `Added subtask "${title}" to "${target.title}".` +
+            missingDoneWhen +
+            planIncomplete +
+            checkpointText(target),
         }
       }
 
@@ -674,6 +905,7 @@ function applyAction(action, raw) {
         const [removed] = target.subtasks.splice(index, 1)
         target.confirmation = null
         markSelfCheck(target, { planChange: 'subtask removed' })
+        refreshReviewRequired(target)
         applyDerivedStatus(target)
         ensureActiveSubtask(target)
         target.updatedAt = nowMs()
@@ -701,6 +933,7 @@ function applyAction(action, raw) {
         sub.updatedAt = nowMs()
         target.confirmation = null
         markSelfCheck(target)
+        refreshReviewRequired(target)
         applyDerivedStatus(target)
         const advanced = nextDone ? ensureActiveSubtask(target) : null
         target.updatedAt = nowMs()
@@ -736,6 +969,7 @@ function applyAction(action, raw) {
         sub.updatedAt = nowMs()
         target.confirmation = null
         markSelfCheck(target)
+        refreshReviewRequired(target)
         applyDerivedStatus(target)
         const advanced = status === 'completed' ? ensureActiveSubtask(target) : null
         target.updatedAt = nowMs()
@@ -786,6 +1020,7 @@ function applyAction(action, raw) {
           sub.autoFinalized = false
           target.confirmation = null
           markSelfCheck(target, { nextAction, planChange })
+          refreshReviewRequired(target)
           applyDerivedStatus(target)
           const advanced = ensureActiveSubtask(target)
           target.updatedAt = now
@@ -845,6 +1080,9 @@ function applyAction(action, raw) {
         if (optionId === 'complete' && target.subtasks.length > 0 && !allSubtasksDone(target)) {
           throw new Error('All subtasks must be completed before confirming completion.')
         }
+        if (optionId === 'complete' && target.reviewRequired) {
+          throw new Error('Auto-finalized subtasks need a self-check with evidence before the task can be completed.')
+        }
         const label =
           typeof payload.label === 'string' && payload.label.trim() !== '' ? payload.label.trim() : optionId
         target.confirmation = { optionId, label, customText, at: nowMs() }
@@ -866,10 +1104,13 @@ function applyAction(action, raw) {
         const target = requireTask()
         const status = payload.status
         if (!STATUSES.includes(status)) {
-          throw new Error('status must be pending, in_progress, completed, or cancelled.')
+          throw new Error('status must be pending, in_progress, needs_review, completed, or cancelled.')
         }
         if (status === 'completed' && target.subtasks.length > 0 && !allSubtasksDone(target)) {
           throw new Error('All subtasks must be completed before marking the task completed.')
+        }
+        if (status === 'completed' && target.reviewRequired) {
+          throw new Error('Auto-finalized subtasks need a self-check with evidence before the task can be completed.')
         }
         if (status === 'completed') {
           if (target.requiresConfirmation && target.confirmation === null) {
@@ -1014,25 +1255,28 @@ async function handleActionRoute(req, res) {
 }
 
 const TOOL_DESCRIPTION = [
-  'Read and edit the task list for the current turn, shown above the composer.',
+  'Read and edit the task list shown above the composer. Manual tasks are per-turn; scheduled tasks persist until their next occurrence.',
   'Use action "list" first. Create tasks with "create"; each subtask should include a concrete doneWhen acceptance criterion. When subtasks exist, create starts the first one in_progress automatically.',
   'The plugin injects a compact self-state notice after each tool result: read it; it names the current subtask, doneWhen, evidence, last self-check, and whether the self-check is overdue.',
   'Work on one subtask at a time. When its doneWhen is met, call "check" with status "completed" and concrete evidence before starting the next subtask. "set_subtask_status" and "toggle_subtask" also require evidence for completion.',
   'Use "check" with status "in_progress" to record a checkpoint while still working; nextAction and planChange are recorded, and planChange increments planRevision.',
   'Add or remove subtasks immediately when the plan changes; never batch completions at the end of the turn or mark a subtask complete without evidence.',
-  'At normal turn end the active subtask is auto-finalized with an autoFinalized marker; on error or abort it is marked cancelled. The list is replaced at the start of the next request.',
+  'Scheduled runs use a persistent task that stays visible after the turn for review; the next occurrence resets it and archives the previous run. Manual tasks are replaced at the next request.',
+  'At normal turn end an unchecked active subtask is auto-finalized but the task becomes needs_review, not completed; on error or abort it is cancelled. Set status completed is refused while reviewRequired is true.',
+  'If taskId is omitted, task-scoped actions target the most recently touched active task; still pass taskId explicitly when available.',
   'Call "request_confirmation" to ask the user to confirm a task; after the user answers, call "list" to read task.confirmation.',
   'Do not answer a confirmation yourself: that decision belongs to the user.',
 ].join(' ')
 
 const TASK_PROMPT = [
   '## Task popup protocol',
-  'The task list is your external self-state, not a final report. The user watches it while you work; it is per-turn and replaced at the next request.',
+  'The task list is your external self-state, not a final report. The user watches it while you work. Manual tasks are per-turn and replaced at the next request; scheduled tasks persist for review until their next occurrence.',
   'For every user request, start with `task_window` action "list"; create this turn\'s task with 3–7 concrete subtasks. Give every subtask a real `doneWhen` acceptance criterion. When subtasks exist, `create` starts the first one in_progress automatically.',
   'Work on one subtask at a time. After each tool result the plugin injects a compact self-state notice: read it. It shows the current subtask, its doneWhen, accumulated evidence, the last self-check, and whether the self-check is overdue. Use it to know where you are.',
   'When the doneWhen is met, call `task_window` action "check" with `status: "completed"` and concrete `evidence` before starting the next subtask. Completion without evidence is refused. If the subtask is still in progress and the state is stale, call "check" with `status: "in_progress"`, a short evidence note, and the next action; this resets the self-check counter.',
-  'When the plan changes, add or remove subtasks immediately; set `planChange` on `check` so the revision is recorded. Never batch completions at the end of the turn. At normal turn end the active subtask is auto-finalized and marked `autoFinalized`; on error or abort it is cancelled.',
-  'Scheduled/automation runs arrive as user messages containing `[SCHEDULE REMINDER BATCH]`. They are still user requests: call `task_window` with action "list", use the automatically created task whose title starts with "定时任务：", add 3–7 subtasks with doneWhen, and keep statuses current.',
+  'When the plan changes, add or remove subtasks immediately; set `planChange` on `check` so the revision is recorded. Never batch completions at the end of the turn. At normal turn end an unchecked active subtask is auto-finalized but the task becomes `needs_review`, not completed; on error or abort it is cancelled.',
+  'Scheduled/automation runs arrive as user messages containing `[SCHEDULE REMINDER BATCH]`. They use a persistent task whose title starts with "定时任务：" and which stays visible after the turn for review; the next occurrence resets it and archives the previous run. Call `list`, add 3–7 subtasks with doneWhen immediately, and keep statuses current. If the notice says PLAN INCOMPLETE, add the missing plan items before doing more work.',
+  'If `taskId` is omitted, task-scoped actions target the most recently touched active task; still pass `taskId` and `subtaskId` explicitly. A task with `reviewRequired` or status `needs_review` cannot be marked completed until each auto-finalized subtask is checked with evidence.',
   'When a task needs a user decision or confirmation, call `request_confirmation` for that task so the client popup is used instead of a plain-text question; do not ask the same question again in text. The popup offers suggested options and a custom answer; after the user answers, call `list` and follow `task.confirmation`.',
   'Use `task_window` for task tracking even if `todo_write` is also available. Do not answer a confirmation yourself.',
 ].join('\n')
@@ -1048,11 +1292,17 @@ function renderToolValue(_args, value) {
       const subtasks = Array.isArray(task.subtasks) ? task.subtasks : []
       const done = subtasks.filter((sub) => sub.status === 'completed').length
       const progress = subtasks.length > 0 ? ` (${done}/${subtasks.length})` : ''
-      const mark = awaiting.has(task.id) ? 'awaiting' : task.status
-      lines.push(`- [${mark}] ${task.title}${progress} id=${task.id}`)
+      const mark = task.reviewRequired === true ? 'needs_review' : awaiting.has(task.id) ? 'awaiting' : task.status
+      lines.push(
+        `- [${mark}] ${task.title}${progress} id=${task.id}` +
+          (task.reviewRequired === true ? ' reviewRequired' : ''),
+      )
       for (const sub of subtasks.slice(0, 20)) {
         const subStatus = sub.status || (sub.done === true ? 'completed' : 'pending')
-        lines.push(`  - [${subStatus}] ${sub.title} id=${sub.id}`)
+        lines.push(
+          `  - [${subStatus}] ${sub.title} id=${sub.id}` +
+            (sub.autoFinalized === true ? ' autoFinalized' : ''),
+        )
       }
       if (subtasks.length > 20) lines.push(`  - ...and ${subtasks.length - 20} more subtasks`)
     }
@@ -1076,7 +1326,7 @@ export function apply(ctx) {
           const data = event && event.data
           const message = data && data.message ? data.message : data
           const text = messageText(message)
-          if (text.includes('[SCHEDULE REMINDER BATCH]')) ensureScheduledTasks(sessionId, text)
+          if (text.includes('[SCHEDULE REMINDER BATCH]')) ensureScheduledTasks(sessionId, text, ctx)
           return
         }
         if (type === 'turn/end') {
@@ -1091,7 +1341,9 @@ export function apply(ctx) {
         if (type !== 'turn/start') return
         lastTouchedTask.delete(sessionId)
         const before = state.tasks.length
-        state.tasks = state.tasks.filter((task) => task.sessionId !== sessionId)
+        state.tasks = state.tasks.filter(
+          (task) => task.sessionId !== sessionId || task.kind === 'scheduled',
+        )
         if (state.tasks.length !== before) saveState()
       }),
     'task-window-popup: finalize at turn end and reset at turn start',
@@ -1124,7 +1376,7 @@ export function apply(ctx) {
           const task = activeTaskForSession(sessionId)
           if (task === undefined) return downstream
           const active = activeSubtask(task)
-          if (active === undefined) return downstream
+          if (active === undefined && task.kind !== 'scheduled') return downstream
           task.callsSinceCheck = Math.min((Number(task.callsSinceCheck) || 0) + 1, 999)
           const notice = selfStateNotice(task, active)
           return {

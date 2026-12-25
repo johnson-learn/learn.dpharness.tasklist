@@ -21,6 +21,10 @@ window.__ModuleLoader__.load({
       statusCompleted: '已完成',
       statusCancelled: '已取消',
       statusAwaiting: '待确认',
+      statusNeedsReview: '待复核',
+      reviewRequired: '未自检',
+      scheduledTask: '自动',
+      runCount: '第 {count} 次',
       confirmTask: '确认',
       subtaskProgress: '子任务',
       activeSubtask: '当前子任务',
@@ -63,6 +67,10 @@ window.__ModuleLoader__.load({
       statusCompleted: 'Completed',
       statusCancelled: 'Cancelled',
       statusAwaiting: 'Awaiting',
+      statusNeedsReview: 'Needs review',
+      reviewRequired: 'Not self-checked',
+      scheduledTask: 'Auto',
+      runCount: 'Run {count}',
       confirmTask: 'Confirm',
       subtaskProgress: 'Subtasks',
       activeSubtask: 'Active subtask',
@@ -344,6 +352,7 @@ window.__ModuleLoader__.load({
 .twp-inline-dot::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); }
 .twp-inline-dot-progress::before { background: var(--dsw-alias-brand-primary); }
 .twp-inline-dot-awaiting::before { background: var(--dsw-alias-state-warn-primary); }
+.twp-inline-dot-review::before { background: var(--dsw-alias-state-warn-primary); }
 .twp-inline-dot-done::before { background: var(--dsw-alias-state-success-primary); }
 .twp-inline-dot-cancelled::before { background: var(--dsw-alias-state-error-primary); }
 .twp-inline-error {
@@ -352,6 +361,11 @@ window.__ModuleLoader__.load({
 }
 .twp-inline-error .twp-btn { flex: none; }
 .twp-inline-task { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.twp-inline-kind {
+  flex: none; font-size: 9px; line-height: 14px; padding: 0 5px;
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: 999px;
+  color: var(--dsw-alias-label-secondary);
+}
 .twp-inline-progress { flex: none; font-size: 10px; line-height: 16px; color: var(--dsw-alias-label-tertiary); white-space: nowrap; }
 .twp-inline-status {
   flex: none; font-size: 10px; line-height: 16px; white-space: nowrap;
@@ -359,10 +373,16 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-label-secondary);
 }
 .twp-inline-status-awaiting { color: var(--dsw-alias-state-warn-primary); border-color: var(--dsw-alias-state-warn-primary); }
+.twp-inline-status-needs_review { color: var(--dsw-alias-state-warn-primary); border-color: var(--dsw-alias-state-warn-primary); }
 .twp-inline-status-in_progress { color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }
 .twp-inline-status-completed { color: var(--dsw-alias-state-success-primary); border-color: var(--dsw-alias-state-success-primary); }
 .twp-inline-status-cancelled { color: var(--dsw-alias-label-secondary); }
 .twp-inline-status-pending { color: var(--dsw-alias-label-secondary); }
+.twp-inline-review {
+  flex: none; font-size: 9px; line-height: 14px; padding: 0 5px;
+  border-radius: 999px; color: var(--dsw-alias-state-warn-primary);
+  border: 1px solid var(--dsw-alias-state-warn-primary);
+}
 .twp-inline-empty { color: var(--dsw-alias-label-secondary); font-size: 12px; padding: 2px 0; }
 .twp-overlay {
   position: fixed; inset: 0; z-index: 2147483000; display: flex; align-items: center;
@@ -634,6 +654,7 @@ window.__ModuleLoader__.load({
 
     function taskDisplayStatus(task, awaiting) {
       if (task.status === 'cancelled') return 'cancelled'
+      if (task.status === 'needs_review' || task.reviewRequired === true) return 'needs_review'
       if (awaiting) return 'awaiting'
       if (task.status === 'completed') return 'completed'
       if (task.status === 'in_progress') return 'in_progress'
@@ -644,6 +665,8 @@ window.__ModuleLoader__.load({
       switch (status) {
         case 'awaiting':
           return t('statusAwaiting')
+        case 'needs_review':
+          return t('statusNeedsReview')
         case 'in_progress':
           return t('statusInProgress')
         case 'completed':
@@ -658,11 +681,12 @@ window.__ModuleLoader__.load({
     function sortTasks(tasks, awaiting) {
       const rank = (task) => {
         const status = taskDisplayStatus(task, awaiting.has(task.id))
-        if (status === 'awaiting') return 0
-        if (status === 'in_progress') return 1
-        if (status === 'pending') return 2
-        if (status === 'completed') return 3
-        return 4
+        if (status === 'needs_review') return 0
+        if (status === 'awaiting') return 1
+        if (status === 'in_progress') return 2
+        if (status === 'pending') return 3
+        if (status === 'completed') return 4
+        return 5
       }
       return tasks.slice().sort((a, b) => {
         const byRank = rank(a) - rank(b)
@@ -791,7 +815,11 @@ window.__ModuleLoader__.load({
       const pendingCount = tasks.filter(
         (task) => task.status === 'pending' && !awaiting.has(task.id),
       ).length
+      const reviewCount = tasks.filter(
+        (task) => taskDisplayStatus(task, awaiting.has(task.id)) === 'needs_review',
+      ).length
       const summaryParts = []
+      if (reviewCount > 0) summaryParts.push(t('statusNeedsReview') + ' ' + reviewCount)
       if (doneCount > 0) summaryParts.push(t('statusCompleted') + ' ' + doneCount)
       if (activeCount > 0) summaryParts.push(t('statusInProgress') + ' ' + activeCount)
       if (pendingCount > 0) summaryParts.push(t('statusPending') + ' ' + pendingCount)
@@ -943,7 +971,9 @@ window.__ModuleLoader__.load({
                     const isAwaiting = awaiting.has(task.id)
                     const status = taskDisplayStatus(task, isAwaiting)
                     const dotClass =
-                      status === 'awaiting'
+                      status === 'needs_review'
+                        ? ' twp-inline-dot-review'
+                        : status === 'awaiting'
                         ? ' twp-inline-dot-awaiting'
                         : status === 'in_progress'
                           ? ' twp-inline-dot-progress'
@@ -975,6 +1005,16 @@ window.__ModuleLoader__.load({
                               h(Chevron, { collapsed: !expanded }),
                             )
                           : h('span', { className: 'twp-inline-expand-spacer', 'aria-hidden': 'true' }),
+                        task.kind === 'scheduled'
+                          ? h(
+                              'span',
+                              {
+                                className: 'twp-inline-kind',
+                                title: t('runCount').replace('{count}', String(task.runCount || 1)),
+                              },
+                              t('scheduledTask'),
+                            )
+                          : null,
                         h('span', { className: 'twp-inline-task', title: task.title }, task.title),
                         total > 0
                           ? h('span', { className: 'twp-inline-progress' }, `${done}/${total}`)
@@ -984,6 +1024,9 @@ window.__ModuleLoader__.load({
                           { className: 'twp-inline-status twp-inline-status-' + status },
                           statusLabel(t, status),
                         ),
+                        task.reviewRequired || status === 'needs_review'
+                          ? h('span', { className: 'twp-inline-review' }, t('reviewRequired'))
+                          : null,
                         isAwaiting
                           ? h(
                               'button',
@@ -1109,12 +1152,13 @@ window.__ModuleLoader__.load({
         (sub) => sub.status === 'completed' || sub.done === true,
       ).length
       const allDone = total === 0 || done === total
+      const canComplete = allDone && liveTask.reviewRequired !== true
       const options = [
         {
           id: 'complete',
           label: t('optComplete'),
           desc: t('optCompleteDesc'),
-          disabled: !allDone,
+          disabled: !canComplete,
         },
         { id: 'continue', label: t('optContinue'), desc: t('optContinueDesc'), disabled: false },
         { id: 'defer', label: t('optDefer'), desc: t('optDeferDesc'), disabled: false },
