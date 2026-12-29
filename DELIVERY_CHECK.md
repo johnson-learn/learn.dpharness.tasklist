@@ -1,9 +1,42 @@
-﻿# 任务弹窗插件交付验收报告 0.3.4
+# 任务弹窗插件交付验收报告 0.3.6
 
 - 插件：`dsh-task-window-popup`
-- 版本：`0.3.4`
+- 版本：`0.3.6`
 - 目标环境：DSH `>=0.2.2-rc.5 <0.5.0`；实测 `0.4.0-rc.1` / Desktop profile
-- 结论：**PASS**。六轮复核提出的问题全部修复，每一条都有可复现的探针证据。
+- 结论：**PASS**。六轮复核提出的问题全部修复，另修复任务执行顺序、中断保留、一键清空，以及本轮的上拉调整高度失效与拖动卡顿；每一条都有可复现的探针证据。
+
+## 0. 0.3.6 本轮修复
+
+用户报告两次："任务弹窗上拉窗口怎么现在又不行了"、"有时候行但很卡"。
+
+| 问题 | 根因 | 修复 |
+|---|---|---|
+| 任务少时上拉完全没反应 | `.twp-inline-list` 只设 `max-height`（`maxHeight: listHeight+'px'`），而 **max-height 只能封顶、不能撑高**。任务只有一两行、自然高度低于拖柄值时，把上限拉大不产生任何视觉变化 | 区分 unsized/sized：未拖动时值只是上限（贴合内容）；一旦拖动即写入真实 `height`，既可拉高也可压低，并用 `data-twp-list-sized` 标记 |
+| 往下拖反而变高 | 下限是 96px，而一两行的列表自然高度只有 48px | 新增 `LIST_FLOOR_PX = 48`，`clampListHeight` 与 Home 键都改用它 |
+| 拖动过程很卡、有时会弹回 | 每个 `pointermove` 都 `setListHeight`，重渲染整张任务表；且 1 秒状态轮询重渲染时用上次已提交值覆盖实时高度 | 拖动期间直接写 DOM（`applyListBox`），松手才提交一次状态；并加无依赖 `useEffect` 在每次渲染后重放实时高度，使轮询无法抢占 |
+| 矮窗口下拖柄被顶出屏幕、再也拖不动 | 大窗口拖出的高度超过矮窗口上限，面板顶部连拖柄一起跑到视口外 | `resize` 监听里自动 clamp 到新视口上限并持久化 |
+
+### 0.3.6 证据（真实浏览器 + 真实 React + 真实鼠标）
+
+新增三组探针，均在 headless Chrome 里加载真实 `client.js`、React 18.3.1 UMD，用 CDP `Input.dispatchMouseEvent` 发真实鼠标事件，读真实 `getBoundingClientRect()`：
+
+- `probe-layout-harness.mjs`：把真实 CSS 注入静态页，2 行任务时 maxHeight 设 96/180/240/320 而列表恒为 48px、面板恒为 99px（复现失效）；20 行时正常。修后 sized 模式下 2 行任务 48→96→180→240→320 逐级变高，面板 99→147→231→291→371。
+- `probe-grip.mjs`（jsdom，25 项）：新增"拖动前只有 cap / 拖动后变成真实 height / 双击回到贴合内容"三项断言；并用 `MutationObserver` 证明拖动全程 rows 被改动次数为 **0**。
+- `probe-e2e-drag.mjs`（真实浏览器，1/2/20 行各跑一遍）：初始 panel 257 → 上拖 140px 得 panel 397、list 320、`sized=1`、`storedSized=1`；下拖 100px 得 panel 297；双击回到 sized=0、panel 257；再拖到 340 后 `Page.reload` 高度完整存活；拖到底停在 48px、面板仍可见；拖到顶 clamp 到视口上限 499；窗口从 900 缩到 520 后自动从 499 收窄到 322 且拖柄 `gripHit=true`。全程无 page error。
+- `probe-e2e-states.mjs`（真实浏览器，11 项）：折叠后 stored 保留、展开精确还原 320px、再拖到 380；清空任务不崩溃且记忆保留；重新灌任务自动套用 380→430；切换会话沿用 430 并可继续拖到 470。
+
+**为什么之前的测试没发现**：`probe-grip.mjs` 跑在 jsdom，所有高度恒为 0，只断言 `style.maxHeight` 与 localStorage，从不测量真实高度——所以"拖动 140px 设置 320px"一直"通过"，而用户看到的是列表纹丝不动。本轮补上了真实布局这一层。
+
+## 0.1 0.3.5 修复
+
+| 问题 | 根因 | 修复 |
+|---|---|---|
+| 任务列表明明有未完成任务，智能体却跳过后面的任务去做了新任务 | `activeTaskForSession` 用 `updatedAt` 倒序挑当前任务，而列表按创建顺序显示；`lastTouchedTask` 还会把刚碰过的任务直接提到最前 | 改为按 `createdAt` 升序挑“最早且仍有未完成工作”的任务；`lastTouchedTask` 降级为同位次 tiebreaker，不再改变顺序 |
+| 中途异常中断后，已完成任务被移出任务窗 | `reconcileTurnEnd` 在 `turn/end` 非 `completed` 时把当前子任务和整条任务都标为 `cancelled`，于是下一轮 `sessionHasUnfinishedWork` 为假、已完成兄弟任务被回收 | 中断不再取消任务：保留计划与当前子任务，只补 `nextAction`；只有显式取消才终止任务 |
+| 在已完成任务中新增子任务后，新任务和子任务错误显示“进行中” | `add_subtask` 无条件 `ensureActiveSubtask`，`applyDerivedStatus` 又把“已有完成项”视为仍在运行 | 先判断本会话是否另有任务持有当前步骤：有则新子任务保持 `pending`、任务回落 `pending`、不抢占当前步骤；空闲时才立即启动 |
+| 轮末自动收尾后，计划里剩下的 pending 子任务永远不会启动 | 轮末只 `autoFinalized` 当前子任务 | 普通任务在无 active 子任务时把第一个 `pending` 提升为 `in_progress`；定时任务刻意排除（一轮即一个工作单元，轮末保持 `needs_review`） |
+| 缺少一键清空 | — | 新增 `clear_all` 动作与垃圾桶按钮（位于频率按钮之前），确认后清空本会话全部任务与子任务，空窗禁用 |
+
 
 ## 1. 修复范围
 

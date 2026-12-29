@@ -715,14 +715,31 @@ function consumeUserInstruction(task) {
   return true
 }
 
-function retainAcrossTurns(task) {
+// A task still holds work the agent owes: a subtask nobody has finished, or a
+// plan that was never started. Users may append to or edit any task, including
+// one that had finished, so unfinished work is what decides retention - never
+// the status alone, which is derived and can lag behind a fresh insertion.
+function hasUnfinishedWork(task) {
+  if (task === null || task === undefined) return false
+  if (task.status === 'cancelled') return false
+  if (task.status === 'in_progress' || task.status === 'pending') return true
+  if (!Array.isArray(task.subtasks)) return false
+  return task.subtasks.some((sub) => sub.status === 'pending' || sub.status === 'in_progress')
+}
+
+// `alsoKeepCompleted` carries the user's rule that a finished task is not wiped
+// from the window while anything else in the session is still outstanding: the
+// plan is a record of the whole request, not only of the current step.
+function retainAcrossTurns(task, alsoKeepCompleted = false) {
   if (task.kind === 'scheduled') return true
   if (task.reviewRequired === true || task.status === 'needs_review') return true
+  if (hasUnfinishedWork(task)) return true
   if (isAwaitingConfirmation(task)) return true
   if (task.confirmation !== null) {
     if (task.confirmation.acknowledgedAt === null) return true
     if (task.status === 'in_progress') return true
   }
+  if (alsoKeepCompleted && task.status !== 'cancelled') return true
   return false
 }
 
@@ -905,21 +922,7 @@ function shouldInjectNotice(task, active) {
 
 function activeTaskForSession(sessionId) {
   if (typeof sessionId !== 'string' || sessionId === '') return undefined
-  const touchedId = lastTouchedTask.get(sessionId)
-  if (touchedId !== undefined) {
-    const touched = findTask(touchedId)
-    if (
-      touched !== undefined &&
-      touched.sessionId === sessionId &&
-      touched.status !== 'completed' &&
-      touched.status !== 'cancelled' &&
-      (activeSubtask(touched) !== undefined ||
-        touched.reviewRequired === true ||
-        touched.status === 'needs_review' ||
-        (touched.kind === 'scheduled' && touched.status === 'in_progress'))
-    ) return touched
-  }
-  return state.tasks
+  const runnable = state.tasks
     .filter(
       (task) =>
         task.sessionId === sessionId &&
@@ -930,7 +933,26 @@ function activeTaskForSession(sessionId) {
           task.status === 'needs_review' ||
           (task.kind === 'scheduled' && task.status === 'in_progress')),
     )
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0]
+    // Work through the list in the order the user sees it. Picking the most
+    // recently updated task let a newer task jump ahead of an earlier one that
+    // was still waiting, so the earlier task was silently skipped.
+    .sort(
+      (a, b) =>
+        (a.createdAt || a.updatedAt || 0) - (b.createdAt || b.updatedAt || 0) ||
+        (a.updatedAt || 0) - (b.updatedAt || 0),
+    )
+  if (runnable.length === 0) return undefined
+  const earliest = runnable[0]
+  // A recently touched task is only a tiebreaker among tasks that start at the
+  // same point; it must never promote a later task past an earlier waiting one.
+  const touchedId = lastTouchedTask.get(sessionId)
+  if (touchedId !== undefined && earliest.id !== touchedId) {
+    const touched = runnable.find((task) => task.id === touchedId)
+    if (touched !== undefined && (touched.createdAt || 0) <= (earliest.createdAt || 0)) {
+      return touched
+    }
+  }
+  return earliest
 }
 
 function reconcileTurnEnd(sessionId, reasonKind) {
@@ -968,16 +990,42 @@ function reconcileTurnEnd(sessionId, reasonKind) {
       }
       applyDerivedStatus(task)
       if (task.reviewRequired) task.status = 'needs_review'
-    } else {
-      if (active !== undefined) {
-        active.status = 'cancelled'
-        active.done = false
-        active.autoFinalized = false
-        active.updatedAt = nowMs()
-        changed = true
+      // Auto-finalizing the active subtask must not orphan the rest of the plan:
+      // a subtask left pending with nothing running reads as "finished" to the
+      // agent, which then stops even though the user's plan is not done. A manual
+      // task continues in the next turn, so promote the next pending subtask.
+      // A scheduled run is its own unit of work: it stays needs_review until the
+      // next occurrence starts a fresh run, which is where review items carry over.
+      if (
+        task.kind !== 'scheduled' &&
+        task.status !== 'cancelled' &&
+        activeSubtask(task) === undefined
+      ) {
+        const waiting = task.subtasks.find((sub) => sub.status === 'pending')
+        if (waiting !== undefined) {
+          waiting.status = 'in_progress'
+          waiting.done = false
+          waiting.autoFinalized = false
+          waiting.updatedAt = nowMs()
+          if (task.status === 'needs_review' || task.status === 'completed') {
+            task.status = 'in_progress'
+          }
+        }
       }
-      task.status = 'cancelled'
-      task.reviewRequired = false
+    } else {
+      // An aborted or interrupted turn is not a decision to drop the work. The
+      // user still owns an unfinished request and will come back to it, so the
+      // plan and its current step stay exactly as they were; only an explicit
+      // cancel ends a task. Cancelling here also used to wipe the finished
+      // siblings at the next turn start, because nothing unfinished remained.
+      if (active !== undefined) {
+        active.updatedAt = nowMs()
+      }
+      if (task.status === 'pending' && task.subtasks.length > 0) {
+        task.status = 'in_progress'
+      }
+      task.nextAction = task.nextAction || 'The turn was interrupted; continue this task.'
+      changed = true
     }
     task.updatedAt = nowMs()
     changed = true
@@ -1454,7 +1502,23 @@ function applyAction(action, raw) {
         }
         applyDerivedStatus(next)
         ensureActiveSubtask(next)
-        state.tasks.push(next)
+        // A task-level insert can land before or after an existing task of the
+        // same session; an unknown anchor falls back to appending.
+        const anchorId =
+          typeof payload.afterTaskId === 'string'
+            ? payload.afterTaskId
+            : typeof payload.beforeTaskId === 'string'
+              ? payload.beforeTaskId
+              : ''
+        const anchorAt =
+          anchorId === '' ? -1 : state.tasks.findIndex((task) => task.id === anchorId)
+        if (anchorAt === -1) {
+          state.tasks.push(next)
+        } else if (typeof payload.beforeTaskId === 'string' && payload.beforeTaskId === anchorId) {
+          state.tasks.splice(anchorAt, 0, next)
+        } else {
+          state.tasks.splice(anchorAt + 1, 0, next)
+        }
         touchTask(sessionId, next)
         // saveState throws on failure; applyAction then rolls the push back.
         saveState()
@@ -1666,15 +1730,36 @@ function applyAction(action, raw) {
         }
         consumeUserInstruction(target)
         target.confirmation = null
+        // Adding work to a task must never pretend that work is already running.
+        // While another task in this session holds the current step, anything
+        // added here waits its turn as pending; the running task keeps the pointer
+        // and keeps its status. Only a task that is not queued behind someone else
+        // starts the new subtask immediately.
+        const otherTaskRunning = state.tasks.some(
+          (item) =>
+            item.sessionId === target.sessionId &&
+            item.id !== target.id &&
+            item.status !== 'cancelled' &&
+            item.status !== 'completed' &&
+            activeSubtask(item) !== undefined,
+        )
+        const queuedBehindOtherWork = otherTaskRunning && activeSubtask(target) === undefined
         if (
-          (target.status === 'pending' || target.status === 'needs_review') &&
-          target.subtasks.length > 0
+          !queuedBehindOtherWork &&
+          (target.status === 'pending' || target.status === 'needs_review')
         ) {
           target.status = 'in_progress'
         }
         markSelfCheck(target, { planChange: 'subtask added' })
         applyDerivedStatus(target)
-        ensureActiveSubtask(target)
+        if (queuedBehindOtherWork) {
+          // A derived status treats "some subtasks are done" as "still running".
+          // For a task queued behind the one that actually holds the current step
+          // that is wrong: nothing of it is running, so it reads as not started.
+          target.status = 'pending'
+        } else {
+          ensureActiveSubtask(target)
+        }
         target.updatedAt = now
         saveState()
         const missingDoneWhen = doneWhen === ''
@@ -2027,6 +2112,29 @@ function applyAction(action, raw) {
         }
         saveState()
         return { ...snap(), message: `Deleted task "${target.title}".` }
+      }
+
+      case 'clear_all': {
+        // The user asked for one control that empties the window. It is scoped to
+        // the session the click came from, so clearing one conversation never
+        // reaches into another one's plan.
+        if (sessionId === '') return fail('clear_all needs a sessionId.', sessionId)
+        const removed = state.tasks.filter((task) => task.sessionId === sessionId)
+        if (removed.length === 0) {
+          return { ...snap(), message: 'This session has no tasks to clear.' }
+        }
+        const removedIds = new Set(removed.map((task) => task.id))
+        state.tasks = state.tasks.filter((task) => task.sessionId !== sessionId)
+        for (const id of removedIds) lastNotice.delete(id)
+        for (const [session, id] of lastTouchedTask) {
+          if (removedIds.has(id)) lastTouchedTask.delete(session)
+        }
+        saveState()
+        return {
+          ...snap(),
+          cleared: removed.length,
+          message: `Cleared ${removed.length} task(s) from this session.`,
+        }
       }
 
       case 'seed_demo': {
@@ -2407,6 +2515,13 @@ export function apply(ctx, config = {}) {
         const before = state.tasks.length
         let keepChanged = false
         const dropped = []
+        // The window is the record of the whole request. While any task of this
+        // session still has unfinished work, its finished siblings stay visible:
+        // dropping them mid-request made a fresh subtask look like a new task and
+        // hid the context the user had just built up.
+        const sessionHasUnfinished = state.tasks.some(
+          (task) => task.sessionId === sessionId && hasUnfinishedWork(task),
+        )
         state.tasks = state.tasks.filter(
           (task) => {
             if (task.sessionId !== sessionId) return true
@@ -2415,11 +2530,19 @@ export function apply(ctx, config = {}) {
               keepChanged = true
               return true
             }
-            const keep = retainAcrossTurns(task)
+            const keep = retainAcrossTurns(task, sessionHasUnfinished)
             if (!keep) dropped.push(task.id)
             return keep
           },
         )
+        // A retained task with pending subtasks but nothing running would leave
+        // the agent with no current step, so hand it the next one explicitly.
+        for (const task of state.tasks) {
+          if (task.sessionId !== sessionId) continue
+          if (task.status !== 'in_progress') continue
+          if (activeSubtask(task) !== undefined) continue
+          if (ensureActiveSubtask(task) !== null) keepChanged = true
+        }
         // Reclaimed tasks must not leave notice-throttle entries behind.
         for (const id of dropped) lastNotice.delete(id)
         if (state.tasks.length !== before || keepChanged) {
@@ -2543,6 +2666,7 @@ export function apply(ctx, config = {}) {
                 'request_confirmation',
                 'set_status',
                 'delete',
+                'clear_all',
                 'seed_demo',
                 'set_notice_frequency',
               ],

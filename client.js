@@ -36,6 +36,9 @@ window.__ModuleLoader__.load({
       noticeEveryHint: '默认档每几次调用注入一次（1–50）',
       noticeEveryInvalid: '请输入 1–50 的整数',
       noticeEverySaveFailed: '保存失败，已恢复为当前生效值',
+      clearAll: '清空全部任务',
+      clearAllConfirm: '确定清空本会话的全部任务和子任务？此操作不可撤销。',
+      clearAllFailed: '清空失败',
       editSubtask: '编辑',
       deleteSubtask: '删除',
       confirmDelete: '确认删除',
@@ -62,6 +65,24 @@ window.__ModuleLoader__.load({
       insertAbove: '在此项之前插入子任务',
       insertBelow: '在此项之后插入子任务',
       insertAtTop: '在最前面插入子任务',
+      addTask: '新增任务',
+      addTaskAbove: '在此任务之前新增任务',
+      addTaskBelow: '在此任务之后新增任务',
+      moreTaskActions: '任务操作',
+      addTaskTop: '在最前面新增任务',
+      addTaskBottom: '在最后面新增任务',
+      resizeHandle: '拖动调整任务列表高度（当前 {height}px，最大 {max}px）；方向键微调，双击恢复默认',
+      editTask: '编辑任务',
+      deleteTask: '删除任务',
+      newTaskTitle: '新任务标题',
+      newTaskNotes: '备注（可选）',
+      newTaskTitleRequired: '任务标题不能为空。',
+      taskSaveFailed: '任务保存失败。',
+      taskDeleteFailed: '任务删除失败。',
+      chooseInsertKind: '要新增什么？',
+      chooseInsertTask: '新建任务',
+      chooseInsertSubtask: '新建子任务',
+      insertChooserHint: '选择新建任务或新建子任务',
       newSubtaskTitle: '新子任务标题',
       newSubtaskDoneWhen: '完成标准（可选）',
       confirmTask: '确认',
@@ -121,6 +142,9 @@ window.__ModuleLoader__.load({
       noticeEveryHint: 'Calls between default-tier notices (1–50)',
       noticeEveryInvalid: 'Enter an integer from 1 to 50',
       noticeEverySaveFailed: 'Save failed; restored the current value',
+      clearAll: 'Clear all tasks',
+      clearAllConfirm: 'Clear every task and subtask in this session? This cannot be undone.',
+      clearAllFailed: 'Clear failed',
       editSubtask: 'Edit',
       deleteSubtask: 'Delete',
       confirmDelete: 'Delete it',
@@ -147,6 +171,25 @@ window.__ModuleLoader__.load({
       insertAbove: 'Insert a subtask before this one',
       insertBelow: 'Insert a subtask after this one',
       insertAtTop: 'Insert a subtask at the top',
+      addTask: 'Add task',
+      addTaskAbove: 'Add a task before this one',
+      addTaskBelow: 'Add a task after this one',
+      moreTaskActions: 'Task actions',
+      addTaskTop: 'Add a task at the top',
+      addTaskBottom: 'Add a task at the end',
+      resizeHandle:
+        'Drag to resize the task list (now {height}px, up to {max}px); arrow keys adjust, double click resets',
+      editTask: 'Edit task',
+      deleteTask: 'Delete task',
+      newTaskTitle: 'New task title',
+      newTaskNotes: 'Notes (optional)',
+      newTaskTitleRequired: 'A task title is required.',
+      taskSaveFailed: 'Could not save the task.',
+      taskDeleteFailed: 'Could not delete the task.',
+      chooseInsertKind: 'What should be added?',
+      chooseInsertTask: 'New task',
+      chooseInsertSubtask: 'New subtask',
+      insertChooserHint: 'Choose new task or new subtask',
       newSubtaskTitle: 'New subtask title',
       newSubtaskDoneWhen: 'Done when (optional)',
       confirmTask: 'Confirm',
@@ -340,7 +383,9 @@ window.__ModuleLoader__.load({
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
-.twp-inline-body { display: flex; flex-direction: column; gap: 8px; padding: 6px 12px; }
+/* The extra top padding is the band the pull handle sits in, so the centred pill
+   never overlaps the header text underneath it. */
+.twp-inline-body { display: flex; flex-direction: column; gap: 8px; padding: 13px 12px 6px; }
 .twp-inline-header {
   display: flex; align-items: center; gap: 10px; width: 100%; padding: 0 44px 0 0;
   border: none; background: transparent; text-align: left; cursor: pointer;
@@ -373,8 +418,14 @@ window.__ModuleLoader__.load({
 .twp-inline-chevron { display: grid; flex: none; place-items: center; color: var(--dsw-alias-label-tertiary); }
 .twp-inline-list {
   display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0;
-  list-style: none; max-height: 180px; overflow-y: auto;
+  list-style: none; overflow-y: auto; max-height: none;
+  /* flex: none keeps a dragged height exact inside the column body; without it
+     the flex algorithm is free to shrink the list back under the set height. */
+  flex: none;
 }
+/* The list keeps its own height, set inline from the drag handle. Growing past
+   the viewport would push the composer off screen, so the browser window is the
+   hard stop and listMaxPx() only sets a softer one. */
 .twp-inline-row {
   display: flex; align-items: center; gap: 10px; min-width: 0;
   font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary);
@@ -391,13 +442,34 @@ window.__ModuleLoader__.load({
 }
 .twp-inline-subs { display: flex; flex-direction: column; gap: 4px; padding: 2px 0 2px 26px; }
 .twp-inline-sub {
-  display: flex; align-items: flex-start; gap: 6px; min-width: 0;
+  /* Grid, not flex: only the TITLE shares line 1 with the status label and the
+     action cluster, so only the title ever has to shrink. The doneWhen/evidence
+     lines span the remaining columns, so they keep the full width instead of
+     being squeezed into a narrow text column beside the buttons. */
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr) auto auto;
+  column-gap: 6px; row-gap: 1px;
+  align-items: start; min-width: 0;
   font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary);
 }
+.twp-inline-sub-completed { color: var(--dsw-alias-label-tertiary); }
 .twp-inline-sub-body {
-  display: flex; flex: 1 1 auto; flex-direction: column; gap: 1px;
-  min-width: 0;
+  /* The body's children become grid items of .twp-inline-sub so the title can
+     sit beside the status label and the buttons, while doneWhen/evidence get
+     their own full-width rows instead of a narrow column. */
+  display: contents;
 }
+/* Line 1: mark | title | status | actions. Only the title (the 1fr track) ever
+   shrinks; the status label keeps its natural width and is never clipped, the
+   action cluster keeps its fixed width. Later rows span every column after the
+   mark, so they use the full row width. */
+.twp-inline-sub-mark { grid-column: 1; grid-row: 1; }
+.twp-inline-sub-title { grid-column: 2; grid-row: 1; }
+.twp-inline-sub-status { grid-column: 3; grid-row: 1; }
+.twp-inline-sub-more,
+.twp-inline-sub-actions { grid-column: 4; grid-row: 1; }
+.twp-inline-sub-meta,
+.twp-inline-sub-auto { grid-column: 2 / -1; }
 .twp-inline-sub-completed { color: var(--dsw-alias-label-tertiary); }
 .twp-inline-sub-completed .twp-inline-sub-title { text-decoration: line-through; }
 .twp-inline-sub-mark {
@@ -443,8 +515,9 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-label-primary);
   border-color: var(--dsw-alias-border-l1);
 }
-/* The open state adds icon buttons inline, so the row text keeps the remaining
-   width and shrinks by itself; nothing is pushed onto a second line. */
+/* The open state adds icon buttons inline. The grid keeps the status label at
+   its natural width (it is never clipped) and gives the whole shrink burden to
+   the title track, so nothing is pushed onto a second line. */
 .twp-inline-sub-actions { display: flex; flex: none; align-items: center; gap: 2px; }
 .twp-inline-sub-act {
   flex: none; width: 18px; height: 16px; padding: 0; cursor: pointer;
@@ -458,6 +531,88 @@ window.__ModuleLoader__.load({
   border-color: var(--dsw-alias-border-l1);
 }
 .twp-inline-sub-act:disabled { cursor: default; opacity: 0.4; }
+/* Task-level cluster: same visual language as the subtask one, one size up. */
+.twp-inline-row-more {
+  flex: none; width: 20px; height: 18px; padding: 0; cursor: pointer;
+  font-size: 13px; line-height: 16px; text-align: center;
+  border-radius: 6px; border: 1px solid transparent;
+  background: transparent; color: var(--dsw-alias-label-tertiary);
+  opacity: 0.5; transition: opacity 120ms ease;
+}
+.twp-inline-row:hover .twp-inline-row-more,
+.twp-inline-row-more:focus-visible,
+.twp-inline-row-more-open { opacity: 1; }
+.twp-inline-row-more:hover,
+.twp-inline-row-more-open {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-border-l1);
+}
+.twp-inline-row-actions { display: flex; flex: none; align-items: center; gap: 2px; }
+.twp-inline-row-act {
+  flex: none; width: 20px; height: 18px; padding: 0; cursor: pointer;
+  font-size: 12px; line-height: 16px; text-align: center;
+  border-radius: 6px; border: 1px solid transparent;
+  background: transparent; color: var(--dsw-alias-label-tertiary);
+}
+.twp-inline-row-act:hover,
+.twp-inline-row-act:focus-visible {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-border-l1);
+}
+.twp-inline-row-act:disabled { cursor: default; opacity: 0.4; }
+.twp-inline-row-del:hover,
+.twp-inline-row-del:focus-visible,
+.twp-inline-row-del-armed {
+  color: var(--dsw-alias-state-error-primary);
+  border-color: var(--dsw-alias-state-error-primary);
+}
+.twp-inline-row-addsub { color: var(--dsw-alias-brand-primary); }
+/* The task form is a list-level block, not a row child, so it keeps full width. */
+.twp-task-form {
+  display: flex; flex-direction: column; gap: 5px; width: 100%; min-width: 0;
+  padding: 8px 10px; box-sizing: border-box;
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px;
+  background: var(--dsw-alias-bg-l2);
+}
+.twp-inline-add-tail {
+  align-self: flex-start; margin-top: 2px; padding: 2px 6px; cursor: pointer;
+  font-size: 11px; line-height: 16px; border-radius: 6px;
+  border: 1px dashed var(--dsw-alias-border-l1);
+  background: transparent; color: var(--dsw-alias-label-tertiary);
+}
+.twp-inline-add-tail:hover {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-brand-primary);
+}
+/* Resize handle: a small grabber centred on the panel's own top border, the way
+   sheets and side panels expose a pull handle. The panel's bottom is pinned above
+   the composer, so dragging the top edge up makes the panel - and the list inside
+   it - taller. It is one short rounded pill: no texture strips, no visible text. */
+.twp-inline-grip {
+  position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; justify-content: center;
+  width: 72px; height: 13px; padding: 0; margin: 0;
+  border: none; border-radius: 0 0 9px 9px; background: transparent;
+  /* label-tertiary, not border-l1: a border alias sits almost at the panel
+     background, which made the resting pill effectively invisible. */
+  color: var(--dsw-alias-label-tertiary); cursor: ns-resize; z-index: 2;
+  touch-action: none; -webkit-user-select: none; user-select: none;
+}
+.twp-inline-grip-pill {
+  width: 26px; height: 3px; border-radius: 999px; background: currentColor;
+  opacity: 0.72; transition: opacity 120ms ease, color 120ms ease;
+}
+/* Hover and drag change brightness only, never length: the handle keeps one
+   predictable size, and the change in contrast is what signals "grabbable". */
+.twp-inline-grip:hover { color: var(--dsw-alias-label-primary); }
+.twp-inline-grip:hover .twp-inline-grip-pill,
+.twp-inline-grip:focus-visible .twp-inline-grip-pill { opacity: 1; }
+.twp-inline-grip:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px;
+}
+.twp-inline.twp-resizing { -webkit-user-select: none; user-select: none; }
+.twp-inline.twp-resizing .twp-inline-grip { color: var(--dsw-alias-brand-primary); }
+.twp-inline.twp-resizing .twp-inline-grip-pill { opacity: 1; }
 .twp-inline-sub-del:hover,
 .twp-inline-sub-del:focus-visible,
 .twp-inline-sub-del-armed {
@@ -465,7 +620,15 @@ window.__ModuleLoader__.load({
   border-color: var(--dsw-alias-state-error-primary);
 }
 .twp-edit-row { align-items: stretch; }
-.twp-edit-form { display: flex; flex: 1 1 auto; flex-direction: column; gap: 4px; min-width: 0; }
+/* The editor is its own full-width row. It must not inherit the subtask row's
+   four-column grid: without this it landed in the 12px marker column and every
+   character in the inputs wrapped onto its own line. */
+.twp-inline-sub.twp-edit-row {
+  display: block; grid-template-columns: none; grid-template-rows: none;
+  column-gap: 0; row-gap: 0;
+}
+.twp-inline-sub.twp-edit-row > * { grid-column: auto; grid-row: auto; }
+.twp-edit-form { display: flex; flex: 1 1 auto; flex-direction: column; gap: 4px; min-width: 0; width: 100%; }
 .twp-edit-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .twp-edit-label { font-size: 10px; line-height: 14px; color: var(--dsw-alias-label-tertiary); }
 .twp-edit-input {
@@ -538,6 +701,17 @@ window.__ModuleLoader__.load({
   background: transparent; color: var(--dsw-alias-label-tertiary); white-space: nowrap;
 }
 .twp-inline-freq:hover { color: var(--dsw-alias-label-primary); }
+.twp-inline-clear {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; padding: 0; cursor: pointer;
+  border-radius: 999px; border: 1px solid var(--dsw-alias-border-l1);
+  background: transparent; color: var(--dsw-alias-label-tertiary);
+}
+.twp-inline-clear:hover:not(:disabled) {
+  color: var(--dsw-alias-state-error-primary);
+  border-color: var(--dsw-alias-state-error-primary);
+}
+.twp-inline-clear:disabled { cursor: default; opacity: 0.45; }
 .twp-inline-freq-off {
   color: var(--dsw-alias-state-error-primary);
   border-color: var(--dsw-alias-state-error-primary);
@@ -904,21 +1078,13 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function sortTasks(tasks, awaiting) {
-      const rank = (task) => {
-        const status = taskDisplayStatus(task, awaiting.has(task.id))
-        if (status === 'needs_review') return 0
-        if (status === 'awaiting') return 1
-        if (status === 'in_progress') return 2
-        if (status === 'pending') return 3
-        if (status === 'completed') return 4
-        return 5
-      }
-      return tasks.slice().sort((a, b) => {
-        const byRank = rank(a) - rank(b)
-        if (byRank !== 0) return byRank
-        return (a.createdAt || 0) - (b.createdAt || 0)
-      })
+    // The dock renders tasks in the order the host stores them (creation /
+    // insertion order). It used to sort by status, which made every "insert
+    // above/below this task" and "append at the end" land somewhere else once a
+    // completed task had been pushed down: the arrows compute a host array
+    // index, so the visible neighbour has to be the array neighbour.
+    function sortTasks(tasks) {
+      return tasks.slice()
     }
 
     function Icon({ size = 16 }) {
@@ -1022,17 +1188,143 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // A bin, drawn as an outline so it reads as an action rather than a warning.
+    function TrashIcon() {
+      return h(
+        'svg',
+        {
+          width: 11,
+          height: 11,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 2,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+          focusable: 'false',
+        },
+        h('path', { d: 'M3 6h18' }),
+        h('path', { d: 'M8 6V4h8v2' }),
+        h('path', { d: 'M19 6l-1 14H6L5 6' }),
+        h('path', { d: 'M10 11v6M14 11v6' }),
+      )
+    }
+
+    // The dock used to cap its list at a fixed 180px. The list height is now a
+    // user-owned value, dragged from a visible handle and remembered per browser
+    // profile, so a long plan can be read without scrolling in a tiny window.
+    const LIST_MIN_PX = 96
+    const LIST_FALLBACK_PX = 180
+    // A list holding one or two rows is shorter than the user-facing floor, so
+    // the floor has to give way to the real content: clamping up to 96px would
+    // GROW the panel when the user drags DOWN.
+    const LIST_FLOOR_PX = 48
+    const LIST_STORAGE_KEY = 'dsh.task-window-popup.listHeight'
+    const LIST_SIZED_KEY = 'dsh.task-window-popup.listHeight.sized'
+
+    function listMaxPx() {
+      // Never let the list grow past most of the viewport: the composer below it
+      // still has to stay reachable.
+      try {
+        const viewport = Number(globalThis.window?.innerHeight) || 800
+        return Math.max(LIST_MIN_PX * 2, Math.round(viewport * 0.62))
+      } catch {
+        return 520
+      }
+    }
+
+    // Until the user drags, the list is "unsized": it fits its content and the
+    // stored value is only a CAP. That is the bug this file used to have - a
+    // bare max-height cannot grow a two-row list, so pulling the handle did
+    // nothing at all for short plans. Once the user drags, the list is "sized"
+    // and the stored value becomes a real height that both grows and shrinks.
+    function readStoredSized() {
+      try {
+        return globalThis.window?.localStorage?.getItem(LIST_SIZED_KEY) === '1'
+      } catch {
+        return false
+      }
+    }
+
+    function readStoredListHeight() {
+      try {
+        const raw = globalThis.window?.localStorage?.getItem(LIST_STORAGE_KEY)
+        const value = Number(raw)
+        if (!Number.isFinite(value) || value < LIST_MIN_PX) return LIST_FALLBACK_PX
+        return Math.min(Math.round(value), listMaxPx())
+      } catch {
+        return LIST_FALLBACK_PX
+      }
+    }
+
+    function storeListHeight(px) {
+      try {
+        globalThis.window?.localStorage?.setItem(LIST_STORAGE_KEY, String(Math.round(px)))
+      } catch {
+        // A blocked or full localStorage must not break the drag.
+      }
+    }
+
+    function storeListSized(next) {
+      try {
+        if (next === true) globalThis.window?.localStorage?.setItem(LIST_SIZED_KEY, '1')
+        else globalThis.window?.localStorage?.removeItem(LIST_SIZED_KEY)
+      } catch {
+        // A blocked or full localStorage must not break the drag.
+      }
+    }
+
+    // A measured, laid-out height, or null when the node has no layout (jsdom,
+    // a collapsed panel). Used only to seed a drag so the grab point stays put.
+    function measureListPx(node) {
+      if (node === null || node === undefined) return null
+      try {
+        const rect = node.getBoundingClientRect?.()
+        const value = rect === undefined || rect === null ? 0 : Number(rect.height)
+        if (!Number.isFinite(value) || value <= 0) return null
+        return Math.round(value)
+      } catch {
+        return null
+      }
+    }
+
+    // The list may carry an inline height, an inline max-height, or neither
+    // depending on the mode it was last drawn in. Clear both before writing the
+    // new mode, otherwise a stale inline height wins over the max-height.
+    function wipeInlineSize(node) {
+      node.style.height = ''
+      node.style.maxHeight = ''
+    }
+
     function TaskDock({ t, sessionId, running }) {
       const store = storeFor(sessionId)
       const snapshot = useStore(store)
       const [collapsed, setCollapsed] = React.useState(false)
       const [expandedTasks, setExpandedTasks] = React.useState(() => new Set())
+      const [listHeight, setListHeight] = React.useState(readStoredListHeight)
+      const [sized, setSized] = React.useState(readStoredSized)
+      const [resizing, setResizing] = React.useState(false)
+      const dragRef = React.useRef(null)
+      const listRef = React.useRef(null)
       const tasks = (snapshot.tasks || []).filter((task) => task.sessionId === sessionId)
       const awaitingIds = new Set(snapshot.awaiting || [])
       const awaiting = new Set(
         tasks.filter((task) => awaitingIds.has(task.id)).map((task) => task.id),
       )
-      const sorted = sortTasks(tasks, awaiting)
+      const sorted = sortTasks(tasks)
+      const hasTasks = tasks.length > 0
+      const clearAll = async () => {
+        const body = await store.action('clear_all', {})
+        if (body === null || body.ok !== true) {
+          setClearError((body && body.message) || t('clearAllFailed'))
+          return
+        }
+        setClearError('')
+        // The server already re-rendered the window; drop the local copy so a
+        // failed poll cannot briefly resurrect the cleared rows.
+        store.emit({ tasks: [], awaiting: [], activeConfirmId: null })
+      }
       const countText = t('dockCount').replace('{count}', String(tasks.length))
       const doneCount = tasks.filter((task) => task.status === 'completed').length
       const activeCount = tasks.filter(
@@ -1102,6 +1394,7 @@ window.__ModuleLoader__.load({
       }
       const [everyDraft, setEveryDraft] = React.useState(String(normalEvery))
       const [everyError, setEveryError] = React.useState('')
+      const [clearError, setClearError] = React.useState('')
       React.useEffect(() => {
         setEveryDraft(String(normalEvery))
         setEveryError('')
@@ -1143,8 +1436,7 @@ window.__ModuleLoader__.load({
       // Inline subtask editing: one row at a time, so the panel stays compact.
       const [editing, setEditing] = React.useState(null)
       const [draft, setDraft] = React.useState({ title: '', doneWhen: '', evidence: '' })
-      const [saving, setSaving] = React.useState(false)
-      // A ref lock, not the `saving` state: React state commits asynchronously, so two
+      const [saving, setSaving] = React.useState(false)      // A ref lock, not the `saving` state: React state commits asynchronously, so two
       // clicks in the same tick would both pass a state-only guard and send two writes.
       const savingRef = React.useRef(false)
       const addRequestId = React.useRef('')
@@ -1165,6 +1457,176 @@ window.__ModuleLoader__.load({
       // One row-level action menu at a time; replaces the four inline buttons so the
       // subtask title keeps the horizontal space.
       const [menuFor, setMenuFor] = React.useState(null)
+      // Task-level actions mirror the subtask cluster: one open cluster per row,
+      // plus a task editor/form state that is separate from the subtask one so a
+      // task insert never collides with a subtask insert.
+      const [taskMenuFor, setTaskMenuFor] = React.useState(null)
+      const [taskEditing, setTaskEditing] = React.useState(null)
+      const [taskDraft, setTaskDraft] = React.useState({ title: '', notes: '' })
+      const [taskPendingDelete, setTaskPendingDelete] = React.useState(null)
+      const [taskError, setTaskError] = React.useState('')
+      const beginTaskInsert = (anchor, position) => {
+        setTaskMenuFor(null)
+        setTaskEditing({ anchorId: anchor ? anchor.id : '', position })
+        setTaskDraft({ title: '', notes: '' })
+        setTaskError('')
+      }
+      const beginTaskEdit = (task) => {
+        setTaskMenuFor(null)
+        setTaskEditing({ taskId: task.id })
+        setTaskDraft({ title: task.title || '', notes: task.notes || '' })
+        setTaskError('')
+      }
+      const cancelTaskEdit = () => {
+        setTaskEditing(null)
+        setTaskError('')
+      }
+      const saveTask = async () => {
+        if (savingRef.current) return
+        const title = taskDraft.title.trim()
+        if (title === '') {
+          setTaskError(t('newTaskTitleRequired'))
+          return
+        }
+        savingRef.current = true
+        setSaving(true)
+        setTaskError('')
+        let body = null
+        try {
+          if (taskEditing !== null && taskEditing.taskId) {
+            body = await store.action('update_task', {
+              taskId: taskEditing.taskId,
+              title,
+              notes: taskDraft.notes,
+            })
+          } else {
+            const anchor = taskEditing !== null ? taskEditing.anchorId : ''
+            const position = taskEditing !== null ? taskEditing.position : 'end'
+            const placement =
+              anchor === ''
+                ? {}
+                : position === 'before'
+                  ? { beforeTaskId: anchor }
+                  : { afterTaskId: anchor }
+            body = await store.action('create', { title, notes: taskDraft.notes, ...placement })
+          }
+        } finally {
+          savingRef.current = false
+          setSaving(false)
+        }
+        if (body === null || body.ok !== true) {
+          setTaskError((body && body.message) || t('taskSaveFailed'))
+          return
+        }
+        const created = taskEditing !== null && !taskEditing.taskId
+        if (created) {
+          // A brand-new task has no plan yet, so land the user where the next
+          // action is: expand it and open the subtask form right away. Reuse the
+          // existing add flow instead of duplicating it here.
+          const title = taskDraft.title.trim()
+          const made = (body.tasks || []).find(
+            (item) => item.title === title && Array.isArray(item.subtasks),
+          )
+          setTaskEditing(null)
+          if (made !== undefined) {
+            setExpandedTasks((current) => {
+              const next = new Set(current)
+              next.add(made.id)
+              return next
+            })
+            // Reuse the subtask add flow so the new task gets a valid request id
+            // and the same position defaults as every other add.
+            beginAdd(made)
+          }
+          return
+        }
+        setTaskEditing(null)
+      }
+      const renderTaskForm = () =>
+        h(
+          'div',
+          { className: 'twp-task-form' },
+          h(
+            'label',
+            { className: 'twp-edit-field' },
+            h(
+              'span',
+              { className: 'twp-edit-label' },
+              taskEditing !== null && taskEditing.taskId ? t('editTask') : t('newTaskTitle'),
+            ),
+            h('input', {
+              className: 'twp-edit-input',
+              type: 'text',
+              value: taskDraft.title,
+              placeholder: t('newTaskTitle'),
+              disabled: saving,
+              autoFocus: true,
+              onChange: (event) =>
+                setTaskDraft((current) => ({ ...current, title: event.target.value })),
+            }),
+          ),
+          h(
+            'label',
+            { className: 'twp-edit-field' },
+            h('span', { className: 'twp-edit-label' }, t('newTaskNotes')),
+            h('textarea', {
+              className: 'twp-edit-input twp-edit-textarea',
+              value: taskDraft.notes,
+              rows: 2,
+              placeholder: t('newTaskNotes'),
+              disabled: saving,
+              onChange: (event) =>
+                setTaskDraft((current) => ({ ...current, notes: event.target.value })),
+            }),
+          ),
+          taskError !== '' ? h('div', { className: 'twp-edit-error' }, taskError) : null,
+          h(
+            'div',
+            { className: 'twp-edit-actions' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'twp-btn twp-dock-btn',
+                disabled: saving,
+                onClick: () => void saveTask(),
+              },
+              saving
+                ? t('loading')
+                : taskEditing !== null && taskEditing.taskId
+                  ? t('saveEdit')
+                  : t('addSubtaskSave'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'twp-btn twp-dock-btn',
+                disabled: saving,
+                onClick: cancelTaskEdit,
+              },
+              t('cancelEdit'),
+            ),
+          ),
+        )
+      const removeTask = async (task) => {
+        if (savingRef.current) return
+        savingRef.current = true
+        setSaving(true)
+        setTaskError('')
+        let body = null
+        try {
+          body = await store.action('delete', { taskId: task.id })
+        } finally {
+          savingRef.current = false
+          setSaving(false)
+        }
+        if (body === null || body.ok !== true) {
+          setTaskError((body && body.message) || t('taskDeleteFailed'))
+        }
+        setTaskPendingDelete(null)
+        setTaskMenuFor(null)
+      }
       const beginEdit = (task, sub) => {
         setEditing({ taskId: task.id, subtaskId: sub.id })
         setDraft({
@@ -1431,12 +1893,205 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => () => { confirmBus.dismiss(store) }, [store])
 
+      // Safety net for the mid-drag re-render: the one-second state poll (or a
+      // task update) re-renders the dock, and React would re-apply the last
+      // COMMITTED height over the live drag height, visibly snapping the panel
+      // back while the pointer is still moving. Re-assert the live value after
+      // every render. During a drag this is a no-op write of the same value.
+      React.useEffect(() => {
+        const drag = dragRef.current
+        if (drag !== null) applyListBox(drag.last, true)
+        else applyListBox(listHeight, sized === true)
+      })
+
+      // A height chosen in a tall window can exceed the cap in a short one. Left
+      // alone it pushes the panel's top - and the pull handle - above the
+      // viewport, so the handle becomes unreachable and the panel cannot be
+      // shrunk back with the mouse at all. Re-clamp on resize.
+      React.useEffect(() => {
+        const onResize = () => {
+          setListHeight((current) => {
+            const capped = Math.min(current, listMaxPx())
+            if (capped === current) return current
+            storeListHeight(capped)
+            applyListBox(capped, true)
+            return capped
+          })
+        }
+        globalThis.window?.addEventListener?.('resize', onResize)
+        return () => globalThis.window?.removeEventListener?.('resize', onResize)
+      }, [])
+
+      // The grip owns the panel's top border; the panel's bottom stays put above
+      // the composer. Dragging up therefore grows the list by exactly the
+      // distance the pointer travelled, so the height is a delta from the start
+      // rather than an absolute measurement, which keeps the grab point steady.
+      // The floor is the real content height, so dragging DOWN can actually make
+      // the panel shorter. Clamping to LIST_MIN_PX here would make a 48px
+      // two-row list jump to 96px the moment the user dragged down.
+      const clampListHeight = (px) =>
+        Math.min(Math.max(Math.round(px), LIST_FLOOR_PX), listMaxPx())
+
+      // The DOM is the source of truth DURING a drag. Committing every pointermove
+      // to React state re-rendered the whole dock (every row, every badge) on each
+      // frame, and the one-second state poll could push the height back to the
+      // last committed value mid-drag. Writing the style directly keeps the drag
+      // smooth and makes the poll physically unable to fight it; state is
+      // committed once, on release.
+      const applyListBox = (px, sized) => {
+        const node = listRef.current
+        if (node === null || node === undefined) return
+        if (sized === true) {
+          wipeInlineSize(node)
+          node.style.height = Math.round(px) + 'px'
+          node.style.maxHeight = Math.round(px) + 'px'
+          node.setAttribute('data-twp-list-sized', '1')
+        } else {
+          wipeInlineSize(node)
+          node.style.maxHeight = Math.round(px) + 'px'
+          node.setAttribute('data-twp-list-sized', '0')
+        }
+        node.setAttribute('data-twp-list-height', String(Math.round(px)))
+      }
+
+      const onHandlePointerDown = (event) => {
+        if (event === null || typeof event !== 'object') return
+        if (typeof event.preventDefault === 'function') event.preventDefault()
+        const startY = Number(event.clientY)
+        if (!Number.isFinite(startY)) return
+        // The first pull pins the list to a real height: from here on the value
+        // is a height, not a cap, so a short list can finally grow.
+        const startHeight = sized === true
+          ? listHeight
+          : Math.max(LIST_FLOOR_PX, measureListPx(listRef.current) ?? listHeight)
+        dragRef.current = {
+          pointerId: event.pointerId,
+          startY,
+          startHeight,
+          sized: sized === true,
+          moved: false,
+          last: startHeight,
+        }
+        setResizing(true)
+        setSized(true)
+        // Seed the state with the measured height in the same commit, so the
+        // panel does not jump when the mode flips from cap to height.
+        setListHeight(startHeight)
+        applyListBox(startHeight, true)
+        try {
+          event.currentTarget.setPointerCapture?.(event.pointerId)
+        } catch {
+          // Pointer capture is a nicety; the window listeners still track the drag.
+        }
+      }
+
+      const onHandlePointerMove = (event) => {
+        const drag = dragRef.current
+        if (drag === null || event === null || typeof event !== 'object') return
+        if (drag.pointerId !== undefined && event.pointerId !== undefined && drag.pointerId !== event.pointerId) return
+        const clientY = Number(event.clientY)
+        if (!Number.isFinite(clientY)) return
+        // Upward movement is negative, and it is what grows the list.
+        const next = clampListHeight(drag.startHeight + (drag.startY - clientY))
+        if (next === drag.last) return
+        drag.last = next
+        drag.moved = true
+        // Direct DOM write: no React render during the drag.
+        applyListBox(next, true)
+      }
+
+      const endHandleDrag = (event) => {
+        const drag = dragRef.current
+        if (drag === null) return
+        dragRef.current = null
+        setResizing(false)
+        try {
+          if (event !== null && typeof event === 'object') {
+            event.currentTarget?.releasePointerCapture?.(drag.pointerId)
+          }
+        } catch {
+          // Capture may already be gone.
+        }
+        // Commit exactly once, which is what the poll and reload will read back.
+        const committed = drag.last
+        setListHeight(committed)
+        storeListHeight(committed)
+        storeListSized(true)
+        applyListBox(committed, true)
+      }
+
+      const onHandleKeyDown = (event) => {
+        if (event === null || typeof event !== 'object') return
+        const step = event.shiftKey === true ? 48 : 16
+        let next = null
+        // The handle is the list's top edge, so Up grows the list and Down
+        // shrinks it, matching the drag direction.
+        if (event.key === 'ArrowUp') next = listHeight + step
+        else if (event.key === 'ArrowDown') next = listHeight - step
+        else if (event.key === 'Home') next = LIST_FLOOR_PX
+        else if (event.key === 'End') next = listMaxPx()
+        if (next === null) return
+        if (typeof event.preventDefault === 'function') event.preventDefault()
+        const value = clampListHeight(next)
+        setSized(true)
+        setListHeight(value)
+        storeListHeight(value)
+        storeListSized()
+        applyListBox(value, true)
+      }
+
+      const resetListHeight = () => {
+        // Back to "fit the content": dropping the sized flag makes the list hug
+        // its rows again instead of reserving 180px of empty space.
+        setSized(false)
+        setListHeight(LIST_FALLBACK_PX)
+        storeListHeight(LIST_FALLBACK_PX)
+        storeListSized(false)
+        applyListBox(LIST_FALLBACK_PX, false)
+      }
+
+      const listHeightLabel = t('resizeHandle')
+        .replace('{height}', String(Math.round(listHeight)))
+        .replace('{max}', String(listMaxPx()))
+
       return h(
         'section',
-        { className: 'twp-inline', 'aria-label': countText },
+        {
+          className: 'twp-inline' + (resizing ? ' twp-resizing' : ''),
+          'aria-label': countText,
+        },
+        // The pull handle lives on the panel's own top border, centred. Its
+        // bottom is pinned above the composer, so dragging the top edge up makes
+        // the whole panel - and the list inside it - taller.
+        collapsed
+          ? null
+          : h(
+              'button',
+              {
+                type: 'button',
+                className: 'twp-inline-grip',
+                'aria-label': listHeightLabel,
+                title: listHeightLabel,
+                'aria-orientation': 'horizontal',
+                'data-twp-grip': '1',
+                onPointerDown: onHandlePointerDown,
+                onPointerMove: onHandlePointerMove,
+                onPointerUp: endHandleDrag,
+                onPointerCancel: endHandleDrag,
+                onLostPointerCapture: endHandleDrag,
+                onKeyDown: onHandleKeyDown,
+                onDoubleClick: resetListHeight,
+                onClick: (event) => {
+                  if (event && typeof event.stopPropagation === 'function') {
+                    event.stopPropagation()
+                  }
+                },
+              },
+              h('span', { className: 'twp-inline-grip-pill', 'aria-hidden': 'true' }),
+            ),
         h(
           'div',
-          { className: 'twp-inline-body' },
+          { className: 'twp-inline-body' + (collapsed ? ' twp-collapsed' : '') },
           h(
             'button',
             {
@@ -1459,6 +2114,30 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'twp-inline-freqbar' },
+            // One-click clear, placed before the frequency control as requested.
+            // It asks once through the browser's own confirm so a stray click
+            // cannot delete a plan the user is still working through.
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'twp-inline-clear',
+                title: t('clearAll'),
+                'aria-label': t('clearAll'),
+                disabled: !hasTasks,
+                onClick: (event) => {
+                  if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+                  if (!hasTasks) return
+                  const ask =
+                    typeof globalThis.window?.confirm === 'function'
+                      ? () => globalThis.window.confirm(t('clearAllConfirm'))
+                      : () => true
+                  if (ask() === false) return
+                  void clearAll()
+                },
+              },
+              h(TrashIcon),
+            ),
             h(
               'button',
               {
@@ -1510,6 +2189,9 @@ window.__ModuleLoader__.load({
           everyError !== ''
             ? h('span', { className: 'twp-inline-every-error' }, everyError)
             : null,
+          clearError !== ''
+            ? h('span', { className: 'twp-inline-every-error' }, clearError)
+            : null,
           activeSub
             ? h(
                 'div',
@@ -1559,10 +2241,26 @@ window.__ModuleLoader__.load({
                 snapshot.loading && sorted.length === 0 && !snapshot.error
                   ? h('div', { className: 'twp-inline-empty' }, t('loading'))
                   : null,
+                // Drag handle sits above the list and moves its top edge: pull up
+                // to grow the list, push down to shrink it. It is a button so the
+                // height is also reachable by keyboard, and a double click
+                // restores the default.
                 sorted.length > 0
                   ? h(
                   'div',
-                  { className: 'twp-inline-list' },
+                  {
+                    className: 'twp-inline-list',
+                    ref: listRef,
+                    // Two modes. Before the first drag this is a CAP, so a short
+                    // plan keeps the panel snug. After the user drags it becomes a
+                    // real height, which is the only thing that lets a one-row
+                    // list grow - a cap alone left the handle inert.
+                    style: sized === true
+                      ? { height: Math.round(listHeight) + 'px', maxHeight: Math.round(listHeight) + 'px' }
+                      : { maxHeight: Math.round(listHeight) + 'px' },
+                    'data-twp-list-height': Math.round(listHeight),
+                    'data-twp-list-sized': sized === true ? '1' : '0',
+                  },
                   sorted.map((task) => {
                     const subtasks = Array.isArray(task.subtasks) ? task.subtasks : []
                     const total = subtasks.length
@@ -1584,6 +2282,17 @@ window.__ModuleLoader__.load({
                               ? ' twp-inline-dot-cancelled'
                               : ''
                     const expanded = expandedTasks.has(task.id)
+                    const taskMenuOpen = taskMenuFor === task.id
+                    const taskEditingHere =
+                      taskEditing !== null &&
+                      ((typeof taskEditing.taskId === 'string' && taskEditing.taskId === task.id) ||
+                        (taskEditing.taskId === undefined &&
+                          taskEditing.anchorId === task.id))
+                    // One form component, used for both "new task" and "edit task"
+                    // and for the list tail, so there is a single implementation.
+                    // It renders as a sibling of the task row, so it never inherits
+                    // the row's flex layout and its inputs stay full width.
+                    const taskForm = taskEditingHere ? renderTaskForm() : null
                     // Where a new subtask lands: top, after/before an anchor, or the end.
                     const addingHere =
                       editing !== null && editing.taskId === task.id && editing.subtaskId === 'new'
@@ -1678,6 +2387,9 @@ window.__ModuleLoader__.load({
                     return h(
                       React.Fragment,
                       { key: task.id },
+                      taskEditingHere && taskEditing.position === 'before'
+                        ? taskForm
+                        : null,
                       h(
                         'div',
                         {
@@ -1735,6 +2447,164 @@ window.__ModuleLoader__.load({
                               t('confirmTask'),
                             )
                           : null,
+                        // Task-level "⋯" mirrors the subtask cluster: closed shows one
+                        // dot button, open shows the icon actions inline. The confirm
+                        // badge is dropped while open so the cluster never pushes the
+                        // status label out of the row.
+                        taskMenuOpen
+                          ? null
+                          : h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'twp-inline-row-more',
+                                title: t('moreActions'),
+                                'aria-label': t('moreTaskActions'),
+                                'aria-expanded': false,
+                                'aria-haspopup': 'menu',
+                                disabled: saving,
+                                onClick: (event) => {
+                                  if (event && typeof event.stopPropagation === 'function') {
+                                    event.stopPropagation()
+                                  }
+                                  setTaskMenuFor(task.id)
+                                  setTaskPendingDelete(null)
+                                  setTaskError('')
+                                  setMenuFor(null)
+                                },
+                              },
+                              '⋯',
+                            ),
+                        taskMenuOpen
+                          ? h(
+                              'span',
+                              { className: 'twp-inline-row-actions' },
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'twp-inline-row-act',
+                                  title: t('addTaskAbove'),
+                                  'aria-label': t('addTaskAbove'),
+                                  disabled: saving,
+                                  onClick: (event) => {
+                                    if (event && typeof event.stopPropagation === 'function') {
+                                      event.stopPropagation()
+                                    }
+                                    beginTaskInsert(task, 'before')
+                                  },
+                                },
+                                '↑',
+                              ),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'twp-inline-row-act',
+                                  title: t('addTaskBelow'),
+                                  'aria-label': t('addTaskBelow'),
+                                  disabled: saving,
+                                  onClick: (event) => {
+                                    if (event && typeof event.stopPropagation === 'function') {
+                                      event.stopPropagation()
+                                    }
+                                    beginTaskInsert(task, 'after')
+                                  },
+                                },
+                                '↓',
+                              ),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'twp-inline-row-act twp-inline-row-addsub',
+                                  title: t('addSubtask'),
+                                  'aria-label': t('addSubtask'),
+                                  disabled: saving,
+                                  onClick: (event) => {
+                                    if (event && typeof event.stopPropagation === 'function') {
+                                      event.stopPropagation()
+                                    }
+                                    setTaskMenuFor(null)
+                                    setExpandedTasks((current) => {
+                                      if (current.has(task.id)) return current
+                                      const next = new Set(current)
+                                      next.add(task.id)
+                                      return next
+                                    })
+                                    beginAdd(task)
+                                  },
+                                },
+                                '＋',
+                              ),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'twp-inline-row-act',
+                                  title: t('editTask'),
+                                  'aria-label': t('editTask'),
+                                  disabled: saving,
+                                  onClick: (event) => {
+                                    if (event && typeof event.stopPropagation === 'function') {
+                                      event.stopPropagation()
+                                    }
+                                    beginTaskEdit(task)
+                                  },
+                                },
+                                '✎',
+                              ),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className:
+                                    'twp-inline-row-act twp-inline-row-del' +
+                                    (taskPendingDelete === task.id ? ' twp-inline-row-del-armed' : ''),
+                                  title:
+                                    taskPendingDelete === task.id
+                                      ? t('confirmDelete')
+                                      : t('deleteTask'),
+                                  'aria-label':
+                                    taskPendingDelete === task.id
+                                      ? t('confirmDelete')
+                                      : t('deleteTask'),
+                                  disabled: saving,
+                                  onClick: (event) => {
+                                    if (event && typeof event.stopPropagation === 'function') {
+                                      event.stopPropagation()
+                                    }
+                                    if (taskPendingDelete === task.id) {
+                                      void removeTask(task)
+                                      return
+                                    }
+                                    setTaskError('')
+                                    setTaskPendingDelete(task.id)
+                                  },
+                                },
+                                '🗑',
+                              ),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'twp-inline-row-more twp-inline-row-more-open',
+                                  title: t('moreActions'),
+                                  'aria-label': t('moreTaskActions'),
+                                  'aria-expanded': true,
+                                  onClick: (event) => {
+                                    if (event && typeof event.stopPropagation === 'function') {
+                                      event.stopPropagation()
+                                    }
+                                    setTaskMenuFor(null)
+                                    setTaskPendingDelete(null)
+                                    setTaskError('')
+                                  },
+                                },
+                                '⋯',
+                              ),
+                            )
+                          : null,
                       ),
                       expanded
                         ? h(
@@ -1743,16 +2613,8 @@ window.__ModuleLoader__.load({
                             deleteError !== ''
                               ? h('div', { className: 'twp-edit-error' }, deleteError)
                               : null,
-                            !addingHere && subtasks.length > 0
-                              ? h(
-                                  'button',
-                                  {
-                                    type: 'button',
-                                    className: 'twp-inline-add twp-inline-add-top',
-                                    onClick: () => beginInsert(task, 'start', ''),
-                                  },
-                                  '＋ ' + t('insertAtTop'),
-                                )
+                            taskError !== ''
+                              ? h('div', { className: 'twp-edit-error' }, taskError)
                               : null,
                             subtasks.map((sub, subIndex) => {
                               const subStatus = sub.status || (sub.done ? 'completed' : 'pending')
@@ -1897,7 +2759,10 @@ window.__ModuleLoader__.load({
                                 h(
                                   'span',
                                   { className: 'twp-inline-sub-status' },
-                                  armedHere ? t('confirmDelete') : statusLabel(t, subStatus),
+                                  // Arming a delete must not relabel the row: the
+                                  // status stays whatever the subtask really is.
+                                  // The armed state shows on the button itself.
+                                  statusLabel(t, subStatus),
                                 ),
                                 // Closed: one "⋯" at the row end. Open: the original icon
                                 // buttons appear inline and the same "⋯" moves after them,
@@ -1925,7 +2790,6 @@ window.__ModuleLoader__.load({
                                       },
                                       '⋯',
                                     ),
-                              ),
                                 // Icon actions, shown inline only while this row is open.
                                 menuOpen
                                   ? h(
@@ -2038,6 +2902,7 @@ window.__ModuleLoader__.load({
                                       ),
                                     )
                                   : null,
+                              ),
                             ))
                             }),
                             addingHere && insertIndex === subtasks.length
@@ -2111,19 +2976,29 @@ window.__ModuleLoader__.load({
                                     ),
                                   ),
                                 )
-                              : h(
-                                  'button',
-                                  {
-                                    type: 'button',
-                                    className: 'twp-inline-add',
-                                    onClick: () => beginAdd(task),
-                                  },
-                                  '+ ' + t('addSubtask'),
-                                ),
+                              : null,
                           )
                         : null,
+                      taskEditingHere && taskEditing.position !== 'before' ? taskForm : null,
                     )
                   }),
+                  // A task can always be added after the last row, even when the
+                  // list is empty: without this the only entries would be row menus.
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'twp-inline-add-tail',
+                      disabled: saving,
+                      onClick: () => beginTaskInsert(null, 'end'),
+                    },
+                    '＋ ' + t('addTaskBottom'),
+                  ),
+                  taskEditing !== null &&
+                  taskEditing.taskId === undefined &&
+                  taskEditing.anchorId === ''
+                    ? renderTaskForm()
+                    : null,
                 )
               : snapshot.error || (snapshot.loading && sorted.length === 0)
                 ? null
