@@ -1,7 +1,16 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 
 /**
  * Host half of 任务弹窗.
@@ -20,29 +29,214 @@ const STATUSES = ['pending', 'in_progress', 'needs_review', 'completed', 'cancel
 const SUBTASK_STATUSES = ['pending', 'in_progress', 'completed', 'cancelled']
 const PRIORITIES = ['high', 'medium', 'low']
 const OPTION_IDS = ['complete', 'continue', 'defer', 'cancel', 'custom']
-const STATE_VERSION = 3
+const STATE_VERSION = 5
 const SELF_STATE_SOURCE_KIND = 'task-window-popup'
 const SELF_STATE_OVERDUE_CALLS = 8
 const SELF_STATE_SUMMARY = 'Task self-state'
 const SCHEDULED_NOTES_PREFIX = '[scheduled-run'
+// DSH writes this exact origin line between the reminder marker and the payload
+// (SCHEDULED_MESSAGE_FRAMING); framing detection requires it verbatim.
+const SCHEDULED_MESSAGE_FRAMING = 'This is a scheduled message from the user'
 const SCHEDULED_MIN_SUBTASKS = 3
+const MAX_SUBTASKS = 100
+// A notice every tool result costs tokens on every call; pay only when the
+// state actually changed or the self-check went overdue.
+const SELF_STATE_RECHECK_CALLS = 3
 
-function resolveDataDir() {
-  if (process.env.DSH_PROFILE_DIR) {
+function isDirectory(path) {
+  try {
+    return statSync(path).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function profileDirFromArgv() {
+  for (const arg of process.argv.slice(1)) {
+    if (typeof arg !== 'string' || arg === '' || !isAbsolute(arg) || !isDirectory(arg)) continue
+    try {
+      const manifest = JSON.parse(readFileSync(join(arg, 'package.json'), 'utf8'))
+      if (manifest !== null && typeof manifest === 'object' && manifest.dsh && manifest.dsh.profile) {
+        return arg
+      }
+    } catch {
+      // Not a DSH profile directory.
+    }
+  }
+  return ''
+}
+
+function resolveDataDir(config) {
+  const configured =
+    config !== null && config !== undefined && typeof config.dataDir === 'string'
+      ? config.dataDir.trim()
+      : ''
+  if (configured !== '') return configured
+  const explicit = typeof process.env.DSH_TASK_WINDOW_DATA_DIR === 'string'
+    ? process.env.DSH_TASK_WINDOW_DATA_DIR.trim()
+    : ''
+  if (explicit !== '') return explicit
+  if (typeof process.env.DSH_PROFILE_DIR === 'string' && isDirectory(process.env.DSH_PROFILE_DIR)) {
     return join(process.env.DSH_PROFILE_DIR, 'plugin-data', 'task-window-popup')
   }
-  if (process.env.DSH_HOME) {
-    return join(process.env.DSH_HOME, 'plugin-data', 'task-window-popup')
+  // DSH passes its profile directory as a Host process argument. This avoids
+  // depending on an environment variable that the Desktop Host may not export.
+  const profileDir = profileDirFromArgv()
+  if (profileDir !== '') return join(profileDir, 'plugin-data', 'task-window-popup')
+  if (typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.trim() !== '') {
+    return join(process.env.DSH_HOME.trim(), 'plugin-data', 'task-window-popup')
   }
   return join(homedir(), '.dsh', 'task-window-popup')
 }
 
-const dataDir = resolveDataDir()
-const dataFile = join(dataDir, 'tasks.json')
-const legacyDataFile = join(homedir(), '.dsh', 'task-window-popup', 'tasks.json')
-
-let state = loadState()
+let dataDir = ''
+let dataFile = ''
+let legacyDataFile = join(homedir(), '.dsh', 'task-window-popup', 'tasks.json')
+let state = { version: STATE_VERSION, tasks: [], updatedAt: 0 }
+let loadError = ''
+// A migration or backup recovery is informational, not a failure: it must not
+// keep painting an error banner (or inject DATA WARNING) forever.
+let recoveryNotice = ''
+const lastNotice = new Map()
+let recoveredFrom = ''
 const lastTouchedTask = new Map()
+// Self-state notices are the plugin's largest recurring token cost. "throttled"
+// (default) injects on state change, when self-check goes overdue, and every few
+// calls; "always" restores the old one-per-result behaviour; "off" disables them.
+let noticeMode = 'throttled'
+// How many unchanged tool calls may pass between periodic self-state notices.
+let noticeEvery = SELF_STATE_RECHECK_CALLS
+// The "default" preset is the only tier whose interval the user may edit; it is
+// persisted so a custom value survives a restart.
+let normalEvery = SELF_STATE_RECHECK_CALLS
+// The tier the user last selected. This is stored explicitly because a retuned
+// default can share its interval with another tier, and identity must not depend
+// on that collision.
+let noticePreset = 'normal'
+
+// Ordered from the quietest throttled preset to the loudest, then off/always.
+// "normal" is the default tier and the only one whose interval is user-editable,
+// so its interval is resolved at call time from `normalEvery`.
+const NOTICE_PRESETS = [
+  { id: 'low', noticeMode: 'throttled', noticeEvery: 7, editable: false },
+  { id: 'medium', noticeMode: 'throttled', noticeEvery: 5, editable: false },
+  { id: 'normal', noticeMode: 'throttled', noticeEvery: 3, editable: true },
+  { id: 'high', noticeMode: 'throttled', noticeEvery: 2, editable: false },
+  { id: 'off', noticeMode: 'off', noticeEvery: 3, editable: false },
+  { id: 'always', noticeMode: 'always', noticeEvery: 3, editable: false },
+]
+
+function presetInterval(preset) {
+  if (preset === undefined) return SELF_STATE_RECHECK_CALLS
+  return preset.editable === true ? normalEvery : preset.noticeEvery
+}
+
+function settingsForPreset(preset) {
+  return {
+    noticeMode: preset.noticeMode,
+    noticeEvery: presetInterval(preset),
+    normalEvery,
+    // The selected tier must be stored, not re-derived from the interval: once the
+    // user retunes "normal" to 5 it collides with "medium" (also 5), and matching by
+    // interval would report the wrong tier and make the cycle button appear stuck.
+    noticePreset: preset.id,
+  }
+}
+
+// Aliases keep states written by earlier versions loadable.
+const NOTICE_PRESET_ALIASES = {
+  off: 'off',
+  low: 'low',
+  medium: 'medium',
+  mid: 'medium',
+  normal: 'normal',
+  default: 'normal',
+  high: 'high',
+  always: 'always',
+  every: 'always',
+  max: 'always',
+}
+
+function findNoticePreset(id) {
+  const key = typeof id === 'string' ? id.trim().toLowerCase() : ''
+  const canonical = NOTICE_PRESET_ALIASES[key]
+  return canonical === undefined ? undefined : NOTICE_PRESETS.find((item) => item.id === canonical)
+}
+
+// Recover a tier name for settings written before `noticePreset` existed.
+// 0.3.0 shipped low=6, so a stored interval that no current tier declares must
+// still resolve to the tier the user actually chose instead of "normal".
+const LEGACY_PRESET_INTERVALS = { 6: 'low' }
+
+function inferNoticePreset(mode, every, normal) {
+  if (mode === 'off') return 'off'
+  if (mode === 'always') return 'always'
+  // A retuned default keeps its identity: it is the only editable tier and its
+  // interval is the one that actually runs.
+  if (Number(normal) !== SELF_STATE_RECHECK_CALLS && Number(every) === Number(normal)) return 'normal'
+  const match = NOTICE_PRESETS.find(
+    (preset) =>
+      preset.editable !== true &&
+      preset.noticeMode === 'throttled' &&
+      preset.noticeEvery === Number(every),
+  )
+  if (match !== undefined) return match.id
+  const legacy = LEGACY_PRESET_INTERVALS[Number(every)]
+  return legacy === undefined ? 'normal' : legacy
+}
+
+function normalizeSettings(raw, fallback) {
+  const base = fallback !== null && typeof fallback === 'object'
+    ? fallback
+    : {
+        noticeMode: 'throttled',
+        noticeEvery: SELF_STATE_RECHECK_CALLS,
+        normalEvery: SELF_STATE_RECHECK_CALLS,
+        noticePreset: 'normal',
+      }
+  const mode = raw !== null && raw !== undefined && typeof raw.noticeMode === 'string'
+    ? raw.noticeMode.trim().toLowerCase()
+    : ''
+  const every = raw !== null && raw !== undefined && Number.isFinite(Number(raw.noticeEvery))
+    ? Math.floor(Number(raw.noticeEvery))
+    : Number.NaN
+  const normal =
+    raw !== null && raw !== undefined && Number.isFinite(Number(raw.normalEvery))
+      ? Math.floor(Number(raw.normalEvery))
+      : Number.NaN
+  const validNormal =
+    Number.isFinite(normal) && normal >= 1 && normal <= 50
+      ? normal
+      : Number.isFinite(Number(base.normalEvery)) && Number(base.normalEvery) >= 1
+        ? Math.floor(Number(base.normalEvery))
+        : SELF_STATE_RECHECK_CALLS
+  const validMode = mode === 'always' || mode === 'off' || mode === 'throttled' ? mode : base.noticeMode
+  const validEvery = Number.isFinite(every) && every >= 1 && every <= 50 ? every : base.noticeEvery
+  const stored = raw !== null && raw !== undefined && typeof raw.noticePreset === 'string'
+    ? findNoticePreset(raw.noticePreset)
+    : undefined
+  // Without an explicit tier, derive it from the settings that will actually run:
+  // carrying the previous tier forward would desync it from a mode change.
+  const presetId = stored !== undefined ? stored.id : inferNoticePreset(validMode, validEvery, validNormal)
+  const presetDef = findNoticePreset(presetId)
+  // Keep the three values mutually consistent: a fixed tier always advertises its
+  // own interval, and the editable tier's interval IS `normalEvery`. Without this a
+  // migrated or partially supplied setting could show one tier while the timer ran
+  // another interval, and the next blur would silently retune it.
+  let consistentEvery = validEvery
+  let consistentNormal = validNormal
+  if (presetDef !== undefined && presetDef.editable !== true) {
+    consistentEvery = presetInterval(presetDef)
+  } else if (consistentEvery !== consistentNormal) {
+    consistentNormal = consistentEvery
+  }
+  return {
+    noticeMode: validMode,
+    noticeEvery: consistentEvery,
+    normalEvery: consistentNormal,
+    noticePreset: presetId,
+  }
+}
 
 function nowMs() {
   return Date.now()
@@ -52,7 +246,7 @@ function newId(prefix) {
   return `${prefix}_${randomUUID()}`
 }
 
-function seedTasks(sessionId = null) {
+function seedTasks(sessionId) {
   const now = nowMs()
   const make = (offset, title, notes, priority, status, requiresConfirmation, subtasks) => ({
     id: newId('task'),
@@ -158,7 +352,7 @@ function normalizeTask(raw) {
               : sub.done === true
                 ? 'completed'
                 : 'pending'
-          return {
+          const normalized = {
             id: typeof sub.id === 'string' && sub.id !== '' ? sub.id : newId('sub'),
             title: sub.title.trim(),
             doneWhen: typeof sub.doneWhen === 'string' ? sub.doneWhen.trim() : '',
@@ -168,6 +362,17 @@ function normalizeTask(raw) {
             autoFinalized: sub.autoFinalized === true,
             updatedAt: Number.isFinite(Number(sub.updatedAt)) ? Number(sub.updatedAt) : updatedAt,
           }
+          // Assign rather than declare with `undefined`: a present-but-undefined
+          // property is not lossless JSON, and the tool channel rejects the result.
+          if (typeof sub.requestId === 'string' && sub.requestId !== '') {
+            normalized.requestId = sub.requestId
+          }
+          // Persisted alongside the key so a replay can be compared against the
+          // placement that was actually applied; older records default to "end".
+          if (typeof sub.requestPlacement === 'string' && sub.requestPlacement !== '') {
+            normalized.requestPlacement = sub.requestPlacement
+          }
+          return normalized
         })
         .filter(Boolean)
     : []
@@ -180,6 +385,12 @@ function normalizeTask(raw) {
           label: typeof raw.confirmation.label === 'string' ? raw.confirmation.label : '',
           customText: typeof raw.confirmation.customText === 'string' ? raw.confirmation.customText : '',
           at: Number.isFinite(Number(raw.confirmation.at)) ? Number(raw.confirmation.at) : updatedAt,
+          acknowledgedAt:
+            Number.isFinite(Number(raw.confirmation.acknowledgedAt)) &&
+            Number(raw.confirmation.acknowledgedAt) > 0
+              ? Number(raw.confirmation.acknowledgedAt)
+              : null,
+          keepForOneTurn: raw.confirmation.keepForOneTurn === true,
         }
       : null
   const notes = typeof raw.notes === 'string' ? raw.notes : ''
@@ -188,6 +399,8 @@ function normalizeTask(raw) {
       ? raw.scheduleId
       : scheduleIdFromNotes(notes)
   const kind = raw.kind === 'scheduled' || scheduleId !== '' ? 'scheduled' : 'manual'
+  const reviewRequired = raw.reviewRequired === true || subtasks.some((sub) => sub.autoFinalized === true)
+  const rawStatus = STATUSES.includes(raw.status) ? raw.status : 'pending'
   return {
     id: typeof raw.id === 'string' && raw.id !== '' ? raw.id : newId('task'),
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId !== '' ? raw.sessionId : null,
@@ -200,11 +413,11 @@ function normalizeTask(raw) {
     history: Array.isArray(raw.history)
       ? raw.history.map(normalizeHistoryRun).filter(Boolean).slice(-10)
       : [],
-    reviewRequired: raw.reviewRequired === true,
+    reviewRequired,
     title: raw.title.trim(),
     notes,
     priority: PRIORITIES.includes(raw.priority) ? raw.priority : 'medium',
-    status: STATUSES.includes(raw.status) ? raw.status : 'pending',
+    status: rawStatus === 'completed' && reviewRequired ? 'needs_review' : rawStatus,
     requiresConfirmation: raw.requiresConfirmation === true,
     confirmation,
     planRevision: Number.isFinite(Number(raw.planRevision)) && Number(raw.planRevision) >= 1
@@ -227,46 +440,166 @@ function normalizeTask(raw) {
   }
 }
 
+function emptyState() {
+  return { version: STATE_VERSION, tasks: [], updatedAt: nowMs(), settings: { noticeMode, noticeEvery } }
+}
+
 function readStateFile(file) {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'))
-    const tasks = Array.isArray(parsed.tasks)
-      ? parsed.tasks.map(normalizeTask).filter(Boolean)
-      : []
-    return {
-      version: STATE_VERSION,
-      tasks,
-      updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Number(parsed.updatedAt) : nowMs(),
+    if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.tasks)) {
+      throw new Error('tasks.json must contain a tasks array')
     }
-  } catch {
-    return null
+    return {
+      state: {
+        version: STATE_VERSION,
+        tasks: parsed.tasks.map(normalizeTask).filter(Boolean),
+        updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Number(parsed.updatedAt) : nowMs(),
+        settings: normalizeSettings(parsed.settings, { noticeMode, noticeEvery }),
+      },
+      error: null,
+      missing: false,
+    }
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && error.code === 'ENOENT') {
+      return { state: null, error: null, missing: true }
+    }
+    return {
+      state: null,
+      error: error instanceof Error ? error : new Error(String(error)),
+      missing: false,
+    }
   }
 }
 
 function loadState() {
   const primary = readStateFile(dataFile)
-  if (primary !== null) return primary
-  if (dataFile !== legacyDataFile) {
-    const legacy = readStateFile(legacyDataFile)
-    if (legacy !== null) return legacy
+  if (primary.state !== null) return { state: primary.state, error: '', recoveredFrom: '' }
+
+  let error = primary.error === null ? '' : `Cannot read ${dataFile}: ${primary.error.message}`
+  if (primary.error !== null) {
+    const corruptPath = `${dataFile}.corrupt-${Date.now()}`
+    try {
+      renameSync(dataFile, corruptPath)
+      error += `; corrupt copy kept at ${corruptPath}`
+    } catch {
+      error += '; corrupt file could not be moved aside'
+    }
   }
-  return { version: STATE_VERSION, tasks: [], updatedAt: nowMs() }
+
+  const backup = readStateFile(`${dataFile}.bak`)
+  if (backup.state !== null) {
+    return {
+      state: backup.state,
+      error: `${error}; recovered from ${dataFile}.bak`,
+      recoveredFrom: `${dataFile}.bak`,
+    }
+  }
+
+  if (primary.missing && dataFile !== legacyDataFile) {
+    const legacy = readStateFile(legacyDataFile)
+    if (legacy.state !== null) {
+      return {
+        state: legacy.state,
+        error: `Migrated legacy task data from ${legacyDataFile}`,
+        recoveredFrom: legacyDataFile,
+      }
+    }
+    if (legacy.error !== null) {
+      error += `; legacy data unreadable: ${legacy.error.message}`
+    }
+  }
+
+  return { state: emptyState(), error, recoveredFrom: '' }
+}
+
+function initializeState(config) {
+  dataDir = resolveDataDir(config)
+  dataFile = join(dataDir, 'tasks.json')
+  const requestedMode =
+    config !== null && config !== undefined && typeof config.noticeMode === 'string'
+      ? config.noticeMode.trim().toLowerCase()
+      : ''
+  noticeMode = requestedMode === 'always' || requestedMode === 'off' ? requestedMode : 'throttled'
+  const requestedEvery =
+    config !== null && config !== undefined && Number.isFinite(Number(config.noticeEvery))
+      ? Math.floor(Number(config.noticeEvery))
+      : SELF_STATE_RECHECK_CALLS
+  noticeEvery = requestedEvery >= 1 && requestedEvery <= 50 ? requestedEvery : SELF_STATE_RECHECK_CALLS
+  normalEvery = noticeEvery
+  noticePreset = 'normal'
+  const loaded = loadState()
+  state = loaded.state
+  // A persisted user choice wins over the Config default, so the popup's own
+  // frequency button survives restarts without editing the profile.
+  const persisted = normalizeSettings(state.settings, { noticeMode, noticeEvery, normalEvery, noticePreset })
+  noticeMode = persisted.noticeMode
+  noticeEvery = persisted.noticeEvery
+  normalEvery = persisted.normalEvery
+  noticePreset = persisted.noticePreset
+  state.settings = { ...persisted }
+  recoveredFrom = loaded.recoveredFrom
+  recoveryNotice = ''
+  loadError = ''
+  lastTouchedTask.clear()
+  // A recovered or migrated state is safe to persist; a corrupt state without
+  // recovery is not, so activation never overwrites the only damaged file.
+  if (recoveredFrom !== '') {
+    try {
+      saveState()
+      recoveryNotice = loaded.error
+    } catch (error) {
+      loadError =
+        `${loaded.error}; recovered state could not be written: ` +
+        (error instanceof Error ? error.message : String(error))
+    }
+  } else {
+    loadError = loaded.error
+  }
 }
 
 function saveState() {
-  state.updatedAt = nowMs()
+  const temporary = `${dataFile}.tmp-${process.pid}-${Date.now()}`
   try {
     mkdirSync(dataDir, { recursive: true })
-    writeFileSync(dataFile, JSON.stringify(state, null, 2), 'utf8')
+    // Serialize with the candidate revision and only adopt it once the bytes
+    // are actually on disk: a failed save must not invalidate the client's
+    // revision short-circuit, and must not look like a change.
+    const nextUpdatedAt = nowMs()
+    writeFileSync(temporary, JSON.stringify({ ...state, updatedAt: nextUpdatedAt }, null, 2), 'utf8')
+    if (existsSync(dataFile)) {
+      try {
+        copyFileSync(dataFile, `${dataFile}.bak`)
+      } catch (error) {
+        console.error('[task-window-popup] backup failed:', error)
+      }
+    }
+    try {
+      renameSync(temporary, dataFile)
+    } catch (error) {
+      if (error !== null && typeof error === 'object' && (error.code === 'EEXIST' || error.code === 'EPERM')) {
+        unlinkSync(dataFile)
+        renameSync(temporary, dataFile)
+      } else {
+        throw error
+      }
+    }
+    state.updatedAt = nextUpdatedAt
     return true
   } catch (error) {
+    try {
+      if (existsSync(temporary)) unlinkSync(temporary)
+    } catch {
+      // Leave the temporary file for diagnosis.
+    }
     console.error('[task-window-popup] failed to save tasks:', error)
-    return false
+    throw new Error(`Cannot save task state: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
 
 function allSubtasksDone(task) {
-  return task.subtasks.length > 0 && task.subtasks.every((sub) => sub.status === 'completed')
+  return task.subtasks.length > 0 &&
+    task.subtasks.every((sub) => sub.status === 'completed' || sub.status === 'cancelled')
 }
 
 function isAwaitingConfirmation(task) {
@@ -279,20 +612,52 @@ function isAwaitingConfirmation(task) {
   )
 }
 
+// A user answer other than "complete"/"cancel" is an instruction to keep
+// working, so it must never let a task fall into "completed" on its own.
+function pendingUserInstruction(task) {
+  if (task.confirmation === null || task.confirmation === undefined) return ''
+  if (task.confirmation.instructionConsumed === true) return ''
+  const optionId = task.confirmation.optionId
+  if (optionId === 'complete' || optionId === 'cancel') return ''
+  return typeof optionId === 'string' ? optionId : ''
+}
+
+// Any new work performed after the user asked to keep going consumes that
+// instruction, so later completions are allowed to finish the task.
+function consumeUserInstruction(task) {
+  if (pendingUserInstruction(task) === '') return false
+  task.confirmation.instructionConsumed = true
+  return true
+}
+
+function retainAcrossTurns(task) {
+  if (task.kind === 'scheduled') return true
+  if (task.reviewRequired === true || task.status === 'needs_review') return true
+  if (isAwaitingConfirmation(task)) return true
+  if (task.confirmation !== null) {
+    if (task.confirmation.acknowledgedAt === null) return true
+    if (task.status === 'in_progress') return true
+  }
+  return false
+}
+
 function applyDerivedStatus(task) {
   if (task.status === 'cancelled') return task
   const total = task.subtasks.length
   if (total === 0) return task
-  if (task.subtasks.some((sub) => sub.status === 'cancelled')) {
+  const cancelled = task.subtasks.filter((sub) => sub.status === 'cancelled').length
+  if (cancelled === total) {
     task.status = 'cancelled'
     return task
   }
   const completed = task.subtasks.filter((sub) => sub.status === 'completed').length
   const active = task.subtasks.filter((sub) => sub.status === 'in_progress').length
-  if (completed === total) {
+  if (completed + cancelled === total) {
+    const awaitingAnswer = task.requiresConfirmation && task.confirmation === null
+    const keepWorking = pendingUserInstruction(task) !== ''
     task.status = task.reviewRequired
       ? 'needs_review'
-      : task.requiresConfirmation && task.confirmation === null
+      : awaitingAnswer || keepWorking
         ? 'in_progress'
         : 'completed'
   } else if (active > 0 || completed > 0 || task.status === 'in_progress') {
@@ -381,8 +746,18 @@ function selfStateText(task, active) {
     `Task self-state: ${clipText(task.title, 100)}`,
   ]
   if (active === null || active === undefined) {
-    lines.push('Current: no subtask planned')
-    lines.push(`Plan: ${task.subtasks.length} subtask(s)${task.kind === 'scheduled' ? `; scheduled runs need at least ${SCHEDULED_MIN_SUBTASKS}` : ''}`)
+    if (task.reviewRequired === true || task.status === 'needs_review') {
+      const reviewItems = task.subtasks.filter((sub) => sub.autoFinalized === true).slice(0, 3)
+      lines.push(`Current: needs review (${reviewItems.length} auto-finalized subtask(s)${reviewItems.length === 0 ? '; plan is incomplete' : ''})`)
+      if (reviewItems.length > 0) {
+        lines.push('Review items: ' + reviewItems.map((sub) => `${clipText(sub.title, 60)} (${sub.id})`).join('; '))
+      }
+      lines.push(`Task id: ${task.id}`)
+      lines.push('Next action: call task_window check with status "completed", the taskId/subtaskId above, and concrete evidence. Add a subtask if the plan is incomplete.')
+    } else {
+      lines.push('Current: no subtask planned')
+      lines.push(`Plan: ${task.subtasks.length} subtask(s)${task.kind === 'scheduled' ? `; scheduled runs need at least ${SCHEDULED_MIN_SUBTASKS}` : ''}`)
+    }
   } else {
     const index = task.subtasks.indexOf(active) + 1
     lines.push(`Current: ${index}/${task.subtasks.length} "${clipText(active.title, 100)}"`)
@@ -391,6 +766,7 @@ function selfStateText(task, active) {
   }
   lines.push(
     `Last self-check: ${age} · ${task.callsSinceCheck} tool call(s) since check${overdue ? ' · SELF-CHECK OVERDUE' : ''}`,
+    `Notice cadence: ${noticeMode === 'off' ? 'off' : noticeMode === 'always' ? 'every tool result' : `every ${noticeEvery} tool call(s), plus any state change`}`,
     `Next action: ${clipText(task.nextAction || 'continue the current subtask', 120)}`,
   )
   if (task.kind === 'scheduled' && task.subtasks.length < SCHEDULED_MIN_SUBTASKS) {
@@ -412,6 +788,36 @@ function selfStateNotice(task, active) {
   }
 }
 
+// One notice per tool result is a token tax on every call. Inject only when the
+// observable state changed, the self-check just went overdue, or a periodic
+// refresh is due.
+function noticeSignature(task, active) {
+  return [
+    task.id,
+    task.status,
+    task.planRevision,
+    task.reviewRequired === true ? 'review' : '',
+    active === undefined || active === null ? 'none' : active.id,
+    active === undefined || active === null ? '' : clipText(active.evidence || '', 120),
+  ].join('|')
+}
+
+function shouldInjectNotice(task, active) {
+  if (noticeMode === 'off') return false
+  if (noticeMode === 'always') return true
+  const signature = noticeSignature(task, active)
+  const previous = lastNotice.get(task.id)
+  const overdue = task.callsSinceCheck >= SELF_STATE_OVERDUE_CALLS
+  const periodic = task.callsSinceCheck > 0 && noticeEvery > 0 && task.callsSinceCheck % noticeEvery === 0
+  const changed = previous === undefined || previous.signature !== signature
+  const overdueTurn = overdue && (previous === undefined || previous.overdue !== true)
+  if (changed || overdueTurn || periodic) {
+    lastNotice.set(task.id, { signature, overdue })
+    return true
+  }
+  return false
+}
+
 function activeTaskForSession(sessionId) {
   if (typeof sessionId !== 'string' || sessionId === '') return undefined
   const touchedId = lastTouchedTask.get(sessionId)
@@ -423,6 +829,8 @@ function activeTaskForSession(sessionId) {
       touched.status !== 'completed' &&
       touched.status !== 'cancelled' &&
       (activeSubtask(touched) !== undefined ||
+        touched.reviewRequired === true ||
+        touched.status === 'needs_review' ||
         (touched.kind === 'scheduled' && touched.status === 'in_progress'))
     ) return touched
   }
@@ -433,6 +841,8 @@ function activeTaskForSession(sessionId) {
         task.status !== 'completed' &&
         task.status !== 'cancelled' &&
         (activeSubtask(task) !== undefined ||
+          task.reviewRequired === true ||
+          task.status === 'needs_review' ||
           (task.kind === 'scheduled' && task.status === 'in_progress')),
     )
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0]
@@ -506,21 +916,97 @@ function messageText(message) {
     .join('\n')
 }
 
-function parseScheduledReminders(text) {
-  if (!text.includes('[SCHEDULE REMINDER BATCH]')) return []
-  const marker = 'reminders_json:'
-  const at = text.indexOf(marker)
-  if (at === -1) return []
-  const jsonText = text.slice(at + marker.length).trim()
-  for (let end = jsonText.lastIndexOf(']'); end >= 0; end = jsonText.lastIndexOf(']', end - 1)) {
-    try {
-      const parsed = JSON.parse(jsonText.slice(0, end + 1))
-      if (Array.isArray(parsed)) return parsed
-    } catch {
-      // Try an earlier closing bracket.
-    }
+function firstContentLine(text) {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line !== '') ?? ''
+}
+
+function parseReminderValue(value) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  if (text === '') return ''
+  try {
+    const parsed = JSON.parse(text)
+    return typeof parsed === 'string' ? parsed : text
+  } catch {
+    return text.replace(/^["']|["']$/g, '')
   }
-  return []
+}
+
+function reminderLine(text, names) {
+  for (const name of names) {
+    const prefix = name + ':'
+    const line = text
+      .split(/\r?\n/)
+      .map((candidate) => candidate.trim())
+      .find((candidate) => candidate.startsWith(prefix))
+    if (line !== undefined) return parseReminderValue(line.slice(prefix.length))
+  }
+  return ''
+}
+
+function parseScheduledReminders(text, sourceKind) {
+  const first = firstContentLine(text)
+  const declared = typeof sourceKind === 'string' ? sourceKind.trim() : ''
+  // An explicit non-schedule source wins: a user pasting the marker must not
+  // turn into a scheduled task. Only a missing source falls back to framing,
+  // and that fallback also demands the machine-readable reminder payload line
+  // that DSH writes, not just the human-facing marker.
+  const hasPayloadLines =
+    text.includes('reminders_json:') ||
+    text.includes('schedule_id_json:') ||
+    text.includes('reminder_prompt_json:')
+  // DSH always writes this exact origin line between the marker and the payload
+  // (SCHEDULED_MESSAGE_FRAMING). Requiring it makes an accidental paste of the
+  // marker plus a payload-looking line insufficient on its own.
+  const hasOriginLine = text
+    .split(/\r?\n/)
+    .some((line) => line.trim() === SCHEDULED_MESSAGE_FRAMING)
+  const framed =
+    declared === '' &&
+    (first === '[SCHEDULE REMINDER]' || first === '[SCHEDULE REMINDER BATCH]') &&
+    hasOriginLine &&
+    hasPayloadLines
+  const looksLikeReminder = declared === 'schedule' || framed
+  if (!looksLikeReminder) return []
+
+  if (first === '[SCHEDULE REMINDER BATCH]' || text.includes('\n[SCHEDULE REMINDER BATCH]')) {
+    const marker = 'reminders_json:'
+    const at = text.indexOf(marker)
+    if (at === -1) return []
+    const jsonText = text.slice(at + marker.length).trim()
+    for (let end = jsonText.lastIndexOf(']'); end >= 0; end = jsonText.lastIndexOf(']', end - 1)) {
+      try {
+        const parsed = JSON.parse(jsonText.slice(0, end + 1))
+        if (Array.isArray(parsed)) {
+          return parsed
+            .filter((item) => item !== null && typeof item === 'object')
+            .map((item) => ({
+              schedule_id: typeof item.schedule_id === 'string' ? item.schedule_id : '',
+              occurrence_at: typeof item.occurrence_at === 'string' ? item.occurrence_at : '',
+              reminder_prompt: typeof item.reminder_prompt === 'string' ? item.reminder_prompt : '',
+              title: typeof item.title === 'string' ? item.title : '',
+            }))
+        }
+      } catch {
+        // Try an earlier closing bracket.
+      }
+    }
+    return []
+  }
+
+  if (first !== '[SCHEDULE REMINDER]') return []
+  const scheduleId = reminderLine(text, ['schedule_id_json', 'schedule_id'])
+  const occurrenceAt = reminderLine(text, ['occurrence_at'])
+  const prompt = reminderLine(text, ['reminder_prompt_json', 'reminder_prompt'])
+  if (scheduleId === '' && prompt === '') return []
+  return [{
+    schedule_id: scheduleId,
+    occurrence_at: occurrenceAt,
+    reminder_prompt: prompt,
+    title: '',
+  }]
 }
 
 function scheduledTitle(reminder) {
@@ -581,6 +1067,30 @@ function archiveScheduledRun(task) {
 }
 
 function resetScheduledRun(task, occurrenceAt, title, now) {
+  const carried = task.subtasks
+    .filter((sub) => sub.autoFinalized === true)
+    .map((sub) => ({
+      id: newId('sub'),
+      title: `复核上一轮：${sub.title}`,
+      doneWhen: sub.doneWhen || '确认上一轮结果并补证据',
+      status: 'pending',
+      done: false,
+      evidence: '',
+      autoFinalized: false,
+      updatedAt: now,
+    }))
+  if (task.reviewRequired === true && carried.length === 0) {
+    carried.push({
+      id: newId('sub'),
+      title: `复核上一轮（${task.occurrenceAt || '未知时间'}）的计划不足`,
+      doneWhen: '补足计划或确认上一轮结果并补证据',
+      status: 'pending',
+      done: false,
+      evidence: '',
+      autoFinalized: false,
+      updatedAt: now,
+    })
+  }
   archiveScheduledRun(task)
   task.title = title
   task.kind = 'scheduled'
@@ -594,13 +1104,15 @@ function resetScheduledRun(task, occurrenceAt, title, now) {
   task.planChange = ''
   task.callsSinceCheck = 0
   task.confirmation = null
-  task.subtasks = []
+  task.subtasks = carried
+  applyDerivedStatus(task)
+  ensureActiveSubtask(task)
   task.updatedAt = now
 }
 
-function ensureScheduledTasks(sessionId, text, ctx) {
-  const reminders = parseScheduledReminders(text)
-  if (reminders.length === 0) reminders.push(null)
+function ensureScheduledTasks(sessionId, text, ctx, sourceKind) {
+  const reminders = parseScheduledReminders(text, sourceKind)
+  if (reminders.length === 0) return
   let changed = false
   for (const reminder of reminders) {
     const scheduleId =
@@ -668,19 +1180,35 @@ function ensureScheduledTasks(sessionId, text, ctx) {
   if (changed) saveState()
 }
 
-function snapshot(sessionId = '') {
+function snapshot(sessionId = '', options = {}) {
+  const includeHistory = options.includeHistory !== false
+  // An absent session id must never expose every session's task titles to an
+  // HTTP caller; the tool channel always supplies exec.agent.id.
   const tasks = sessionId === ''
-    ? state.tasks
+    ? []
     : state.tasks.filter((task) => task.sessionId === sessionId)
-  const withCurrent = tasks.map((task) => ({
-    ...task,
-    currentSubtaskId: activeSubtask(task)?.id ?? null,
-  }))
+  const withCurrent = tasks.map((task) => {
+    const next = {
+      ...task,
+      currentSubtaskId: activeSubtask(task)?.id ?? null,
+    }
+    if (!includeHistory) delete next.history
+    return next
+  })
   return {
     ok: true,
     tasks: withCurrent,
     awaiting: withCurrent.filter(isAwaitingConfirmation).map((task) => task.id),
     updatedAt: state.updatedAt,
+    loadError,
+    recoveryNotice,
+    settings: { noticeMode, noticeEvery, normalEvery },
+    currentPreset: noticePreset,
+    noticePresets: NOTICE_PRESETS.map((preset) => ({
+      id: preset.id,
+      every: presetInterval(preset),
+      editable: preset.editable === true,
+    })),
   }
 }
 
@@ -690,16 +1218,37 @@ function fail(message, sessionId = '') {
 
 function applyAction(action, raw) {
   const payload = raw !== null && typeof raw === 'object' ? raw : {}
-  const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : ''
+  const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : ''
+  // Session isolation: every mutating action must name the session that owns the
+  // data. An empty id would skip the ownership check below and let one caller
+  // delete or rewrite another session's tasks, so refuse it up front.
+  // `list` is read-only and already returns an empty list for an absent session,
+  // so it stays callable; every mutating action must name its session.
+  if (sessionId === '' && action !== 'list') {
+    return fail('Task popup requires a non-empty sessionId for this action.', '')
+  }
+  if (loadError !== '' && recoveredFrom === '' && action !== 'list') {
+    return fail(`Task data is unavailable; refusing to overwrite ${dataFile}. ${loadError}`, sessionId)
+  }
   const snap = () => snapshot(sessionId)
+  // Every action mutates `state` in place before saving, so a failed save must
+  // restore the previous in-memory truth instead of leaving a phantom task.
+  const before = JSON.parse(JSON.stringify(state))
+  const touchedBefore = new Map(lastTouchedTask)
+  const restore = () => {
+    state = before
+    lastTouchedTask.clear()
+    for (const [session, id] of touchedBefore) lastTouchedTask.set(session, id)
+  }
   const taskId = typeof payload.taskId === 'string' ? payload.taskId : ''
   let task = taskId === '' ? undefined : findTask(taskId)
-  if (task !== undefined && sessionId !== '' && task.sessionId !== sessionId) task = undefined
+  if (task !== undefined && task.sessionId !== sessionId) task = undefined
   if (task === undefined && taskId === '') {
     const taskScoped = new Set([
       'update_task',
-      'add_subtask',
-      'remove_subtask',
+        'add_subtask',
+        'edit_subtask',
+        'remove_subtask',
       'toggle_subtask',
       'set_subtask_status',
       'check',
@@ -721,10 +1270,31 @@ function applyAction(action, raw) {
   try {
     switch (action) {
       case 'list': {
+        if (sessionId === '') {
+          return { ...snap(), message: 'Task popup requires a session id.' }
+        }
+        let acknowledged = false
+        for (const item of state.tasks) {
+          if (item.sessionId !== sessionId) continue
+          if (item.confirmation !== null && item.confirmation.acknowledgedAt === null) {
+            item.confirmation.acknowledgedAt = nowMs()
+            item.confirmation.keepForOneTurn = true
+            acknowledged = true
+          }
+        }
+        if (acknowledged) saveState()
         const current = snap()
+        const notice = current.loadError !== ''
+          ? ` DATA WARNING: ${current.loadError}`
+          : current.recoveryNotice !== ''
+            ? ` INFO: ${current.recoveryNotice}`
+            : ''
         return {
           ...current,
-          message: `Task popup has ${current.tasks.length} task(s) in this session; ${current.awaiting.length} awaiting confirmation.`,
+          message:
+            `Task popup has ${current.tasks.length} task(s) in this session; ` +
+            `${current.awaiting.length} awaiting confirmation.` +
+            notice,
         }
       }
 
@@ -734,7 +1304,7 @@ function applyAction(action, raw) {
         const createdAt = nowMs()
         const subtasks = Array.isArray(payload.subtasks)
           ? payload.subtasks
-              .slice(0, 100)
+              .slice(0, MAX_SUBTASKS)
               .map((sub) => {
                 const text =
                   typeof sub === 'string'
@@ -801,7 +1371,8 @@ function applyAction(action, raw) {
         ensureActiveSubtask(next)
         state.tasks.push(next)
         touchTask(sessionId, next)
-        if (!saveState()) throw new Error('The task was added in memory but could not be saved to disk.')
+        // saveState throws on failure; applyAction then rolls the push back.
+        saveState()
         const missingDoneWhen = subtasks.filter((sub) => sub.doneWhen === '').length
         return {
           ...snap(),
@@ -864,8 +1435,89 @@ function applyAction(action, raw) {
         const title = typeof payload.title === 'string' ? payload.title.trim() : ''
         if (title === '') throw new Error('A subtask title is required.')
         const doneWhen = typeof payload.doneWhen === 'string' ? payload.doneWhen.trim() : ''
+        // Placement is part of the request: the same key with the same text but a
+        // different insert position is a different request, not a replay.
+        const position = typeof payload.position === 'string' ? payload.position.trim() : ''
+        const afterId = typeof payload.afterSubtaskId === 'string' ? payload.afterSubtaskId.trim() : ''
+        const beforeId = typeof payload.beforeSubtaskId === 'string' ? payload.beforeSubtaskId.trim() : ''
+        if (position !== '' && position !== 'start' && position !== 'end') {
+          throw new Error('position must be "start" or "end".')
+        }
+        if (afterId !== '' && beforeId !== '') {
+          throw new Error('Pass only one of afterSubtaskId or beforeSubtaskId.')
+        }
+        const placementKey =
+          afterId !== ''
+            ? `after:${afterId}`
+            : beforeId !== ''
+              ? `before:${beforeId}`
+              : position === 'start'
+                ? 'start'
+                : 'end'
+        // A double click or a network retry must not append the same subtask twice.
+        // The key is scoped to the task so two different tasks may reuse one client id.
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId.trim() : ''
+        const replayScope = requestId === '' ? '' : `${target.id}\u0000${requestId}`
+        if (replayScope !== '') {
+          const existing = target.subtasks.find((item) => item.requestId === requestId)
+          if (existing !== undefined) {
+            // A retry must resend the SAME payload. If the key now arrives with a
+            // different subtask, the caller reused a stale idempotency key: report a
+            // failure instead of pretending the new payload was inserted.
+            // Every field is compared symmetrically: an older non-empty doneWhen
+            // retried as empty is a change, not a replay (skipping that comparison
+            // used to return ok:true while the stored criterion stayed stale).
+            const previousDoneWhen = typeof existing.doneWhen === 'string' ? existing.doneWhen : ''
+            const previousPlacement = typeof existing.requestPlacement === 'string'
+              ? existing.requestPlacement
+              : 'end'
+            const changed =
+              existing.title !== title ||
+              previousDoneWhen !== doneWhen ||
+              previousPlacement !== placementKey
+            if (changed) {
+              const differences = []
+              if (existing.title !== title) differences.push(`title "${existing.title}"`)
+              if (previousDoneWhen !== doneWhen) {
+                differences.push(`doneWhen ${previousDoneWhen === '' ? '(empty)' : `"${previousDoneWhen}"`}`)
+              }
+              if (previousPlacement !== placementKey) {
+                differences.push(`placement (stored ${previousPlacement}, requested ${placementKey})`)
+              }
+              return fail(
+                `The request id ${requestId} was already used for subtask "${existing.title}" ` +
+                  `(${existing.id}) with a different ${differences.join(', ')}; ` +
+                  `the new subtask "${title}" was NOT inserted. ` +
+                  'Retry with a fresh requestId.',
+                sessionId,
+              )
+            }
+            return {
+              ...snap(),
+              message:
+                `Subtask "${existing.title}" (${existing.id}) already exists; ` +
+                `the repeated request ${requestId} was not inserted again.`,
+            }
+          }
+        }
+        if (target.subtasks.length >= MAX_SUBTASKS) {
+          throw new Error(`A task can hold at most ${MAX_SUBTASKS} subtasks; remove or merge some first.`)
+        }
         const now = nowMs()
-        target.subtasks.push({
+        const indexOf = (subtaskId) => target.subtasks.findIndex((item) => item.id === subtaskId)
+        let insertAt = target.subtasks.length
+        if (afterId !== '') {
+          const anchor = indexOf(afterId)
+          if (anchor === -1) throw new Error(`Unknown subtask id: ${afterId}`)
+          insertAt = anchor + 1
+        } else if (beforeId !== '') {
+          const anchor = indexOf(beforeId)
+          if (anchor === -1) throw new Error(`Unknown subtask id: ${beforeId}`)
+          insertAt = anchor
+        } else if (position === 'start') {
+          insertAt = 0
+        }
+        const created = {
           id: newId('sub'),
           title,
           doneWhen,
@@ -874,8 +1526,20 @@ function applyAction(action, raw) {
           evidence: '',
           autoFinalized: false,
           updatedAt: now,
-        })
+        }
+        // Only record a request id when the caller sent one; an undefined property
+        // would make the tool result non-lossless JSON.
+        if (requestId !== '') created.requestId = requestId
+        if (requestId !== '') created.requestPlacement = placementKey
+        target.subtasks.splice(insertAt, 0, created)
+        consumeUserInstruction(target)
         target.confirmation = null
+        if (
+          (target.status === 'pending' || target.status === 'needs_review') &&
+          target.subtasks.length > 0
+        ) {
+          target.status = 'in_progress'
+        }
         markSelfCheck(target, { planChange: 'subtask added' })
         applyDerivedStatus(target)
         ensureActiveSubtask(target)
@@ -891,8 +1555,66 @@ function applyAction(action, raw) {
           ...snap(),
           message:
             `Added subtask "${title}" to "${target.title}".` +
+            (insertAt === 0
+              ? ' Inserted at the top of the list.'
+              : insertAt < target.subtasks.length - 1
+                ? ` Inserted at position ${insertAt + 1} of ${target.subtasks.length}.`
+                : '') +
             missingDoneWhen +
             planIncomplete +
+            checkpointText(target),
+        }
+      }
+
+      case 'edit_subtask': {
+        const target = requireTask()
+        const subId = typeof payload.subtaskId === 'string' ? payload.subtaskId : ''
+        const sub = target.subtasks.find((item) => item.id === subId)
+        if (sub === undefined) throw new Error(`Unknown subtask id: ${subId}`)
+        const nextTitle = payload.title === undefined ? undefined : String(payload.title).trim()
+        if (nextTitle !== undefined && nextTitle === '') {
+          throw new Error('A subtask title cannot be empty.')
+        }
+        const nextDoneWhen =
+          payload.doneWhen === undefined ? undefined : String(payload.doneWhen).trim()
+        const nextEvidence =
+          payload.evidence === undefined ? undefined : String(payload.evidence)
+        if (nextTitle === undefined && nextDoneWhen === undefined && nextEvidence === undefined) {
+          throw new Error('edit_subtask needs at least one of title, doneWhen, or evidence.')
+        }
+        const changed = []
+        if (nextTitle !== undefined && nextTitle !== sub.title) {
+          sub.title = nextTitle
+          changed.push('title')
+        }
+        if (nextDoneWhen !== undefined && nextDoneWhen !== sub.doneWhen) {
+          sub.doneWhen = nextDoneWhen
+          changed.push('doneWhen')
+        }
+        if (nextEvidence !== undefined && nextEvidence !== sub.evidence) {
+          sub.evidence = nextEvidence
+          changed.push('evidence')
+        }
+        if (changed.length === 0) {
+          return {
+            ...snap(),
+            message: `Subtask "${sub.title}" already had those values; nothing changed.`,
+          }
+        }
+        // An edited plan invalidates a stored user decision that referred to the old plan.
+        consumeUserInstruction(target)
+        target.confirmation = null
+        markSelfCheck(target, { planChange: 'subtask edited' })
+        sub.updatedAt = nowMs()
+        target.updatedAt = nowMs()
+        saveState()
+        return {
+          ...snap(),
+          message:
+            `Updated subtask "${sub.title}" (${changed.join(', ')}) on "${target.title}".` +
+            (sub.doneWhen === ''
+              ? ' This subtask has no doneWhen; add an acceptance criterion so completion is checkable.'
+              : '') +
             checkpointText(target),
         }
       }
@@ -971,7 +1693,7 @@ function applyAction(action, raw) {
         markSelfCheck(target)
         refreshReviewRequired(target)
         applyDerivedStatus(target)
-        const advanced = status === 'completed' ? ensureActiveSubtask(target) : null
+        const advanced = status === 'completed' || status === 'cancelled' ? ensureActiveSubtask(target) : null
         target.updatedAt = nowMs()
         saveState()
         return {
@@ -987,7 +1709,7 @@ function applyAction(action, raw) {
         const target = requireTask()
         const requestedSubId = typeof payload.subtaskId === 'string' ? payload.subtaskId : ''
         const sub = requestedSubId === ''
-          ? activeSubtask(target)
+          ? activeSubtask(target) ?? target.subtasks.find((item) => item.autoFinalized === true)
           : target.subtasks.find((item) => item.id === requestedSubId)
         if (sub === undefined) {
           throw new Error(
@@ -1040,7 +1762,10 @@ function applyAction(action, raw) {
         if (evidence !== '') sub.evidence = evidence
         sub.autoFinalized = false
         sub.updatedAt = now
-        target.status = target.status === 'pending' ? 'in_progress' : target.status
+        target.status =
+          target.status === 'pending' || target.status === 'needs_review'
+            ? 'in_progress'
+            : target.status
         markSelfCheck(target, { nextAction, planChange })
         applyDerivedStatus(target)
         target.updatedAt = now
@@ -1069,6 +1794,9 @@ function applyAction(action, raw) {
 
       case 'confirm': {
         const target = requireTask()
+        if (!isAwaitingConfirmation(target)) {
+          throw new Error('This task is not awaiting user confirmation.')
+        }
         const optionId = payload.optionId
         if (!OPTION_IDS.includes(optionId)) {
           throw new Error('optionId must be complete, continue, defer, cancel, or custom.')
@@ -1085,7 +1813,14 @@ function applyAction(action, raw) {
         }
         const label =
           typeof payload.label === 'string' && payload.label.trim() !== '' ? payload.label.trim() : optionId
-        target.confirmation = { optionId, label, customText, at: nowMs() }
+        target.confirmation = {
+          optionId,
+          label,
+          customText,
+          at: nowMs(),
+          acknowledgedAt: null,
+          keepForOneTurn: false,
+        }
         target.status =
           optionId === 'complete'
             ? 'completed'
@@ -1134,6 +1869,7 @@ function applyAction(action, raw) {
       case 'delete': {
         const target = requireTask()
         state.tasks = state.tasks.filter((item) => item.id !== target.id)
+        lastNotice.delete(target.id)
         for (const [session, id] of lastTouchedTask) {
           if (id === target.id) lastTouchedTask.delete(session)
         }
@@ -1142,21 +1878,91 @@ function applyAction(action, raw) {
       }
 
       case 'seed_demo': {
-        const sessionTasks = sessionId === ''
-          ? state.tasks
-          : state.tasks.filter((task) => task.sessionId === sessionId)
+        const sessionTasks = state.tasks.filter((task) => task.sessionId === sessionId)
         if (sessionTasks.length > 0) {
           return { ...snap(), message: 'This session already has tasks; the demo set was not added.' }
         }
-        state.tasks.push(...seedTasks(sessionId === '' ? null : sessionId))
+        state.tasks.push(...seedTasks(sessionId))
         saveState()
         return { ...snap(), message: 'Loaded the demo task set.' }
+      }
+
+      case 'set_notice_frequency': {
+        const presetId = typeof payload.preset === 'string' ? payload.preset.trim().toLowerCase() : ''
+        const explicitPreset = findNoticePreset(presetId)
+
+        // The default ("normal") tier is the one the user may retune. An explicit
+        // interval arrives as `normalEvery`, or as `noticeEvery` on the internal
+        // /action route, which omits the tier name.
+        const requestedInterval = (() => {
+          const direct = Number(payload.normalEvery)
+          if (Number.isFinite(direct) && direct >= 1 && direct <= 50) return Math.floor(direct)
+          const generic = Number(payload.noticeEvery)
+          if (Number.isFinite(generic) && generic >= 1 && generic <= 50) return Math.floor(generic)
+          return Number.NaN
+        })()
+        const requestedMode =
+          typeof payload.noticeMode === 'string' ? payload.noticeMode.trim().toLowerCase() : ''
+        // An interval without a tier means "retune the editable default tier", so the
+        // request carries that tier too. Deriving the tier from prior state instead
+        // let a request for 9 resolve back to the default 3 while the reply still
+        // said "Applied: custom": the write and the label contradicted each other.
+        const preset =
+          explicitPreset !== undefined
+            ? explicitPreset
+            : Number.isFinite(requestedInterval) && (requestedMode === '' || requestedMode === 'throttled')
+              ? findNoticePreset('normal')
+              : undefined
+        const previous = { noticeMode, noticeEvery, normalEvery, noticePreset }
+        if (Number.isFinite(requestedInterval)) normalEvery = requestedInterval
+
+        const next = preset === undefined
+          ? normalizeSettings(
+              { noticeMode: payload.noticeMode, noticeEvery: payload.noticeEvery, normalEvery },
+              { noticeMode, noticeEvery, normalEvery, noticePreset },
+            )
+          : settingsForPreset(preset)
+        noticeMode = next.noticeMode
+        noticeEvery = next.noticeEvery
+        // Take the normalized value back: without this a call that supplies only
+        // `noticeEvery` keeps the old `normalEvery` in memory and on disk, so the
+        // tier and its interval stay desynced and the next blur retunes the timer.
+        normalEvery = next.normalEvery
+        noticePreset = next.noticePreset
+        state.settings = { noticeMode, noticeEvery, normalEvery, noticePreset }
+        lastNotice.clear()
+        try {
+          saveState()
+        } catch (error) {
+          noticeMode = previous.noticeMode
+          noticeEvery = previous.noticeEvery
+          normalEvery = previous.normalEvery
+          noticePreset = previous.noticePreset
+          throw error
+        }
+
+        // Describe the tier that was actually stored, not the one the payload omitted.
+        const appliedPreset = findNoticePreset(noticePreset)
+        const tierLabel =
+          appliedPreset === undefined
+            ? `custom (every ${normalEvery})`
+            : `${appliedPreset.id}${appliedPreset.editable === true ? ` (editable, every ${normalEvery})` : ''}`
+        const hasCustomNormal = normalEvery !== SELF_STATE_RECHECK_CALLS
+        return {
+          ...snap(),
+          message:
+            `Self-state notice frequency is now ${noticeMode} (every ${noticeEvery} call(s)); ` +
+            `default tier interval is ${normalEvery}${hasCustomNormal ? ' (custom)' : ''}.` +
+            ` Presets in button order: ${NOTICE_PRESETS.map((item) => item.id).join(' → ')}.` +
+            ` Applied: ${tierLabel}.`,
+        }
       }
 
       default:
         return fail(`Unknown action "${String(action)}".`, sessionId)
     }
   } catch (error) {
+    restore()
     return fail(error instanceof Error ? error.message : String(error), sessionId)
   }
 }
@@ -1221,7 +2027,30 @@ async function handleStateResource(request) {
   }
   const url = new URL(request.url, 'http://dsh.internal')
   const sessionId = url.searchParams.get('sessionId') ?? ''
-  return jsonResponse(200, { ...snapshot(sessionId), message: 'Task popup state.' })
+  if (sessionId === '') {
+    return jsonResponse(200, {
+      ok: true,
+      tasks: [],
+      awaiting: [],
+      updatedAt: state.updatedAt,
+      loadError,
+      recoveryNotice,
+    })
+  }
+  const revision = url.searchParams.get('rev') ?? ''
+  if (revision !== '' && Number(revision) === state.updatedAt) {
+    return jsonResponse(200, {
+      ok: true,
+      unchanged: true,
+      updatedAt: state.updatedAt,
+      loadError,
+      recoveryNotice,
+    })
+  }
+  return jsonResponse(200, {
+    ...snapshot(sessionId, { includeHistory: false }),
+    message: 'Task popup state.',
+  })
 }
 
 async function handleActionRoute(req, res) {
@@ -1254,29 +2083,34 @@ async function handleActionRoute(req, res) {
   }
 }
 
+// One sentence, two prompts: the tool description and the system prompt must not
+// disagree about how often the self-state notice arrives.
+const NOTICE_POLICY_SENTENCE =
+  'The self-state notice is injected on demand, not after every result: when the observable state changed, when the self-check just became overdue, and periodically at the interval currently configured by the user (six tiers: low / medium / normal with an editable interval / high / off / always). A saved popup preference overrides the Config default, so do not assume a fixed cadence from this prompt; the notice itself reports the live interval.'
+
 const TOOL_DESCRIPTION = [
-  'Read and edit the task list shown above the composer. Manual tasks are per-turn; scheduled tasks persist until their next occurrence.',
+  'Read and edit the task list shown above the composer. Manual tasks are per-turn, but pending confirmation/review tasks persist until consumed; scheduled tasks persist until their next occurrence.',
   'Use action "list" first. Create tasks with "create"; each subtask should include a concrete doneWhen acceptance criterion. When subtasks exist, create starts the first one in_progress automatically.',
-  'The plugin injects a compact self-state notice after each tool result: read it; it names the current subtask, doneWhen, evidence, last self-check, and whether the self-check is overdue.',
+  NOTICE_POLICY_SENTENCE + ' Read it: it names the current subtask, doneWhen, evidence, last self-check, and whether the self-check is overdue.',
   'Work on one subtask at a time. When its doneWhen is met, call "check" with status "completed" and concrete evidence before starting the next subtask. "set_subtask_status" and "toggle_subtask" also require evidence for completion.',
   'Use "check" with status "in_progress" to record a checkpoint while still working; nextAction and planChange are recorded, and planChange increments planRevision.',
-  'Add or remove subtasks immediately when the plan changes; never batch completions at the end of the turn or mark a subtask complete without evidence.',
-  'Scheduled runs use a persistent task that stays visible after the turn for review; the next occurrence resets it and archives the previous run. Manual tasks are replaced at the next request.',
+  'Add, edit, or remove subtasks immediately when the plan changes; edit_subtask revises a title, doneWhen, or evidence in place. Never batch completions at the end of the turn or mark a subtask complete without evidence.',
+  'Scheduled runs use a persistent task that stays visible after the turn for review; the next occurrence resets it, archives the previous run, and carries auto-finalized items into a review subtask. Manual tasks with a pending confirmation or review also survive until consumed.',
   'At normal turn end an unchecked active subtask is auto-finalized but the task becomes needs_review, not completed; on error or abort it is cancelled. Set status completed is refused while reviewRequired is true.',
-  'If taskId is omitted, task-scoped actions target the most recently touched active task; still pass taskId explicitly when available.',
-  'Call "request_confirmation" to ask the user to confirm a task; after the user answers, call "list" to read task.confirmation.',
+  'If taskId is omitted, task-scoped actions target the most recently touched active/review task; still pass taskId explicitly when available. A task can hold at most 100 subtasks.',
+  'Call "request_confirmation" to ask the user to confirm a task; the answered task is retained across the next turn, so call "list" to read task.confirmation.',
   'Do not answer a confirmation yourself: that decision belongs to the user.',
 ].join(' ')
 
 const TASK_PROMPT = [
   '## Task popup protocol',
-  'The task list is your external self-state, not a final report. The user watches it while you work. Manual tasks are per-turn and replaced at the next request; scheduled tasks persist for review until their next occurrence.',
+  'The task list is your external self-state, not a final report. The user watches it while you work. Manual tasks are per-turn, but a pending confirmation or review task is retained until consumed; scheduled tasks persist for review until their next occurrence.',
   'For every user request, start with `task_window` action "list"; create this turn\'s task with 3–7 concrete subtasks. Give every subtask a real `doneWhen` acceptance criterion. When subtasks exist, `create` starts the first one in_progress automatically.',
-  'Work on one subtask at a time. After each tool result the plugin injects a compact self-state notice: read it. It shows the current subtask, its doneWhen, accumulated evidence, the last self-check, and whether the self-check is overdue. Use it to know where you are.',
+  'Work on one subtask at a time. ' + NOTICE_POLICY_SENTENCE + ' When a notice arrives it shows the current subtask, its doneWhen, accumulated evidence, the last self-check, and whether the self-check is overdue; use it to know where you are.',
   'When the doneWhen is met, call `task_window` action "check" with `status: "completed"` and concrete `evidence` before starting the next subtask. Completion without evidence is refused. If the subtask is still in progress and the state is stale, call "check" with `status: "in_progress"`, a short evidence note, and the next action; this resets the self-check counter.',
-  'When the plan changes, add or remove subtasks immediately; set `planChange` on `check` so the revision is recorded. Never batch completions at the end of the turn. At normal turn end an unchecked active subtask is auto-finalized but the task becomes `needs_review`, not completed; on error or abort it is cancelled.',
-  'Scheduled/automation runs arrive as user messages containing `[SCHEDULE REMINDER BATCH]`. They use a persistent task whose title starts with "定时任务：" and which stays visible after the turn for review; the next occurrence resets it and archives the previous run. Call `list`, add 3–7 subtasks with doneWhen immediately, and keep statuses current. If the notice says PLAN INCOMPLETE, add the missing plan items before doing more work.',
-  'If `taskId` is omitted, task-scoped actions target the most recently touched active task; still pass `taskId` and `subtaskId` explicitly. A task with `reviewRequired` or status `needs_review` cannot be marked completed until each auto-finalized subtask is checked with evidence.',
+  'When the plan changes, add, edit, or remove subtasks immediately; `edit_subtask` changes a title, doneWhen, or evidence without losing progress, and `planChange` on `check` records the revision. Never batch completions at the end of the turn. At normal turn end an unchecked active subtask is auto-finalized but the task becomes `needs_review`, not completed; on error or abort it is cancelled.',
+  'Scheduled/automation runs arrive as either `[SCHEDULE REMINDER BATCH]` or the single `[SCHEDULE REMINDER]` framing. They use a persistent task whose title starts with "定时任务：" and which stays visible after the turn for review; the next occurrence resets it, archives the previous run, and carries auto-finalized items into a review subtask. Call `list`, add 3–7 subtasks with doneWhen immediately, and keep statuses current. If the notice says PLAN INCOMPLETE, add the missing plan items before doing more work.',
+  'If `taskId` is omitted, task-scoped actions target the most recently touched active/review task; still pass `taskId` and `subtaskId` explicitly. A task with `reviewRequired` or status `needs_review` cannot be marked completed until each auto-finalized subtask is checked with evidence; `check` without a subtaskId reviews the first auto-finalized item.',
   'When a task needs a user decision or confirmation, call `request_confirmation` for that task so the client popup is used instead of a plain-text question; do not ask the same question again in text. The popup offers suggested options and a custom answer; after the user answers, call `list` and follow `task.confirmation`.',
   'Use `task_window` for task tracking even if `todo_write` is also available. Do not answer a confirmation yourself.',
 ].join('\n')
@@ -1286,6 +2120,14 @@ function renderToolValue(_args, value) {
   const tasks = Array.isArray(result.tasks) ? result.tasks : []
   const awaiting = new Set(Array.isArray(result.awaiting) ? result.awaiting : [])
   const lines = [typeof result.message === 'string' ? result.message : 'Task popup updated.']
+  if (typeof result.loadError === 'string' && result.loadError !== '') {
+    lines.push(`DATA WARNING: ${result.loadError}`)
+  }
+  // A migration or backup recovery is informational: the data is healthy and
+  // already rewritten, so it must never read as a fatal warning.
+  if (typeof result.recoveryNotice === 'string' && result.recoveryNotice !== '') {
+    lines.push(`INFO: ${result.recoveryNotice}`)
+  }
   if (tasks.length > 0) {
     lines.push('', `Tasks (${tasks.length}; awaiting confirmation: ${awaiting.size}):`)
     for (const task of tasks.slice(0, 25)) {
@@ -1304,6 +2146,12 @@ function renderToolValue(_args, value) {
             (sub.autoFinalized === true ? ' autoFinalized' : ''),
         )
       }
+      if (task.confirmation !== null && task.confirmation !== undefined) {
+        lines.push(
+          `  - user confirmation: ${task.confirmation.label || task.confirmation.optionId}` +
+            ` (optionId=${task.confirmation.optionId})`,
+        )
+      }
       if (subtasks.length > 20) lines.push(`  - ...and ${subtasks.length - 20} more subtasks`)
     }
     if (tasks.length > 25) lines.push(`- ...and ${tasks.length - 25} more`)
@@ -1311,10 +2159,19 @@ function renderToolValue(_args, value) {
   return [{ type: 'text', text: lines.join('\n') }]
 }
 
-export function apply(ctx) {
-  // Materialize the loaded file on first activation. The list is replaced only
-  // when a new turn starts, so the finished turn remains visible for review.
-  saveState()
+export function apply(ctx, config = {}) {
+  initializeState(config)
+  if (loadError === '') {
+    // Materialize an empty state only when the existing source was healthy.
+    try {
+      saveState()
+    } catch (error) {
+      loadError = error instanceof Error ? error.message : String(error)
+      console.error('[task-window-popup] initial save failed:', error)
+    }
+  } else if (recoveredFrom === '') {
+    console.error('[task-window-popup] task data was not overwritten:', loadError)
+  }
 
   ctx.effect(
     () =>
@@ -1326,7 +2183,14 @@ export function apply(ctx) {
           const data = event && event.data
           const message = data && data.message ? data.message : data
           const text = messageText(message)
-          if (text.includes('[SCHEDULE REMINDER BATCH]')) ensureScheduledTasks(sessionId, text, ctx)
+          const sourceKind =
+            (data && data.source && typeof data.source.kind === 'string' ? data.source.kind : '') ||
+            (message && message.source && typeof message.source.kind === 'string' ? message.source.kind : '')
+          try {
+            ensureScheduledTasks(sessionId, text, ctx, sourceKind)
+          } catch (error) {
+            console.error('[task-window-popup] scheduled task reconciliation failed:', error)
+          }
           return
         }
         if (type === 'turn/end') {
@@ -1335,16 +2199,40 @@ export function apply(ctx) {
             event && event.data && event.data.reason && typeof event.data.reason.kind === 'string'
               ? event.data.reason.kind
               : undefined
-          reconcileTurnEnd(sessionId, reasonKind)
+          try {
+            reconcileTurnEnd(sessionId, reasonKind)
+          } catch (error) {
+            console.error('[task-window-popup] turn-end reconciliation failed:', error)
+          }
           return
         }
         if (type !== 'turn/start') return
         lastTouchedTask.delete(sessionId)
         const before = state.tasks.length
+        let keepChanged = false
+        const dropped = []
         state.tasks = state.tasks.filter(
-          (task) => task.sessionId !== sessionId || task.kind === 'scheduled',
+          (task) => {
+            if (task.sessionId !== sessionId) return true
+            if (task.confirmation !== null && task.confirmation.keepForOneTurn === true) {
+              task.confirmation.keepForOneTurn = false
+              keepChanged = true
+              return true
+            }
+            const keep = retainAcrossTurns(task)
+            if (!keep) dropped.push(task.id)
+            return keep
+          },
         )
-        if (state.tasks.length !== before) saveState()
+        // Reclaimed tasks must not leave notice-throttle entries behind.
+        for (const id of dropped) lastNotice.delete(id)
+        if (state.tasks.length !== before || keepChanged) {
+          try {
+            saveState()
+          } catch (error) {
+            console.error('[task-window-popup] turn-start reset failed:', error)
+          }
+        }
       }),
     'task-window-popup: finalize at turn end and reset at turn start',
   )
@@ -1357,8 +2245,17 @@ export function apply(ctx) {
         if (sessionId === '') return
         lastTouchedTask.delete(sessionId)
         const before = state.tasks.length
+        for (const task of state.tasks) {
+          if (task.sessionId === sessionId) lastNotice.delete(task.id)
+        }
         state.tasks = state.tasks.filter((task) => task.sessionId !== sessionId)
-        if (state.tasks.length !== before) saveState()
+        if (state.tasks.length !== before) {
+          try {
+            saveState()
+          } catch (error) {
+            console.error('[task-window-popup] session cleanup failed:', error)
+          }
+        }
       }),
     'task-window-popup: drop tasks for a disposed session',
   )
@@ -1376,8 +2273,14 @@ export function apply(ctx) {
           const task = activeTaskForSession(sessionId)
           if (task === undefined) return downstream
           const active = activeSubtask(task)
-          if (active === undefined && task.kind !== 'scheduled') return downstream
+          if (
+            active === undefined &&
+            task.kind !== 'scheduled' &&
+            task.reviewRequired !== true &&
+            task.status !== 'needs_review'
+          ) return downstream
           task.callsSinceCheck = Math.min((Number(task.callsSinceCheck) || 0) + 1, 999)
+          if (!shouldInjectNotice(task, active)) return downstream
           const notice = selfStateNotice(task, active)
           return {
             ...downstream,
@@ -1445,6 +2348,7 @@ export function apply(ctx) {
                 'set_status',
                 'delete',
                 'seed_demo',
+                'set_notice_frequency',
               ],
               description: 'Operation to perform.',
             },
@@ -1488,7 +2392,7 @@ export function apply(ctx) {
             },
             subtaskId: {
               type: 'string',
-              description: 'Subtask id for toggle/remove/set_subtask_status/check; omit check to target the active subtask.',
+              description: 'Subtask id for toggle/remove/edit_subtask/set_subtask_status/check; omit check to target the active subtask.',
             },
             done: {
               type: 'boolean',
@@ -1502,12 +2406,26 @@ export function apply(ctx) {
             },
             doneWhen: {
               type: 'string',
-              description: 'Acceptance criterion for add_subtask; create subtask objects use their own doneWhen.',
+              description: 'Acceptance criterion for add_subtask or edit_subtask; create subtask objects use their own doneWhen.',
+            },
+            position: {
+              type: 'string',
+              enum: ['start', 'end'],
+              description:
+                'Insertion point for add_subtask: "start" puts it first, "end" (default) appends it. Ignored when afterSubtaskId or beforeSubtaskId is given.',
+            },
+            afterSubtaskId: {
+              type: 'string',
+              description: 'add_subtask inserts directly after this subtask id; use it to place a step mid-plan.',
+            },
+            beforeSubtaskId: {
+              type: 'string',
+              description: 'add_subtask inserts directly before this subtask id; mutually exclusive with afterSubtaskId.',
             },
             evidence: {
               type: 'string',
               description:
-                'Concrete result/evidence; required for completion by check, set_subtask_status, or toggle_subtask.',
+                'Concrete result/evidence; required for completion by check, set_subtask_status, or toggle_subtask. edit_subtask can revise it.',
             },
             nextAction: {
               type: 'string',
@@ -1516,6 +2434,12 @@ export function apply(ctx) {
             planChange: {
               type: 'string',
               description: 'Optional plan-change note; check increments planRevision when provided.',
+            },
+            preset: {
+              type: 'string',
+              enum: ['low', 'medium', 'normal', 'high', 'off', 'always'],
+              description:
+                'Self-state notice frequency for set_notice_frequency: low (every 7 calls), medium (5), normal (3, the editable default), high (2), off (never), always (after every result).',
             },
           },
           required: ['action'],

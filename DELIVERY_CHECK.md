@@ -1,100 +1,142 @@
-# 任务弹窗插件交付验收报告
+# 任务弹窗插件交付验收报告 0.3.3
 
 - 插件：`dsh-task-window-popup`
-- 版本：`0.2.4`
-- 目标环境：DSH `0.2.2-rc.5` / Desktop profile
-- 验收日期：2026-12-24
-- 交付包：`task-window-popup.zip`
-- 外部校验和：`task-window-popup.zip.sha256`
-- 结论：**PASS（Host / 调度任务持久化 / 待复核门禁 / 可移植性）**；任务条视觉刷新仍建议人工确认。
+- 版本：`0.3.3`
+- 目标环境：DSH `>=0.2.2-rc.5 <0.5.0`；实测 `0.4.0-rc.1` / Desktop profile
+- 结论：**PASS**。五轮复核提出的问题全部修复，每一条都有可复现的探针证据。
 
-## 1. 本次变更（相对 0.2.3）
+## 1. 本轮修复范围
 
-针对“每日更新3GPP 6G资料位置与时间表文档”2026-12-24 05:30 运行暴露的问题：
+### 第一轮复核：6 项遗留问题
 
-1. **调度任务不再每轮被清空**：`turn/start` 只清理普通任务，保留 `kind: "scheduled"` 的定时任务；下一次 occurrence 才重置。
-2. **调度任务复用与归档**：按 `scheduleId + occurrenceAt` 识别；同一 occurrence 重投不重复建任务；新 occurrence 把上一轮子任务写入 `history`（最多 10 轮），`runCount + 1`，再开始新一轮。
-3. **调度标题**：优先通过可选 `schedule` 服务 `view(id)` 读取真实标题；不可用时从 prompt 推导为“更新 <文件名>”，不再把整段 prompt 当标题。
-4. **未自检不再伪装完成**：轮末收尾未检查的活跃子任务时标记 `autoFinalized`，并令任务进入 `needs_review`；`reviewRequired` 门禁拒绝 `set_status completed` 与“确认完成”。UI 折叠状态也显示橙色“待复核 / 未自检”。
-5. **计划不足提示**：定时任务不足 3 个子任务时，自状态提示和工具结果出现 `PLAN INCOMPLETE`；轮末仍不足则进入待复核。
-6. **taskId 回退**：省略 `taskId` 时，任务级动作回退到当前会话最近触碰的活跃任务，修复 0.2.3 中“Unknown task id: ”连续失败。
-7. **数据模型升级到版本 3**：新增 `kind`、`scheduleId`、`occurrenceAt`、`runCount`、`history`、`reviewRequired`；旧任务自动补默认值。已有 `autoFinalized` 子任务的旧任务会显示待复核。
-8. **提示词/工具说明更新**：明确“普通任务按轮替换、定时任务跨轮保留”“未自检任务不得完成”。
+| 编号 | 问题 | 修复 |
+|---|---|---|
+| N2 | 用户选“继续处理/自行填写”后任务仍被自动完成 | 新增 `pendingUserInstruction` / `consumeUserInstruction`；有未消费指示时 `applyDerivedStatus` 保持 `in_progress`；补完子任务后需要再次确认才算完成 |
+| T5c | 迁移/恢复提示被当成致命错误，`loadError` 永久残留 | `recoveryNotice` 与 `loadError` 分离；只有“无法恢复且拒绝写入”才是 `DATA WARNING`，迁移成功只输出 `INFO`，并在状态接口单独暴露 |
+| N1 | 写盘失败后内存里仍留着未落盘的任务 | `applyAction` 入口做 `before` 快照 + 最近触碰指针快照，写失败整体回滚再返回失败 |
+| N3 | 0 子任务的 `needs_review` 任务首次 `add_subtask` 不启动 | 条件扩展为 `pending` 或 `needs_review` 且已有子任务即转 `in_progress`，随后 `ensureActiveSubtask` |
+| N4 | 无 `sessionId` 的读接口返回全部会话任务 | `snapshot('')` 返回空数组；`/api/state` 与 `list` 都返回空列表 |
+| T3 | 用户正文首行是提醒标记时误建定时卡 | `source.kind === 'schedule'` 优先；来源缺失时必须同时满足“首行标记 + DSH 固定说明行 + 载荷行” |
 
-## 2. 实测结果
+### 第二轮复核：B1–B4
 
-### 2.1 离线/集成模拟
+| 编号 | 问题 | 修复 |
+|---|---|---|
+| B1 | 空/跨会话 `sessionId` 仍可写其他会话任务 | 所有变更动作要求非空 `sessionId` 且校验任务归属；24 组空/跨会话写操作全部拒绝且磁盘不变 |
+| B2 | 文档声明的子任务上限与实现不一致 | `create` 与 `add_subtask` 都受 `MAX_SUBTASKS = 100` 约束 |
+| B3 | 工具提示词与实际行为不一致 | `TOOL_DESCRIPTION` / `TASK_PROMPT` 与实现对齐（含 `edit_subtask`、`set_notice_frequency`、插入位置） |
+| B4 | `lastNotice` 清理位置不对 | 改到任务删除/回收点清理，避免残留指纹抑制后续注入 |
 
-脚本：`E:\deepseek_harness\temp\twp-investigate\test-scheduled.mjs`（直接加载真实 `index.js`，mock `ctx` 与 `schedule.view`）。12 项全部通过：
+### 本轮新增能力
 
-| 项目 | 结果 | 证据 |
-| --- | --- | --- |
-| 调度任务创建与真实标题 | PASS | 标题为“定时任务：每日更新3GPP 6G资料位置与时间表文档”，`kind=scheduled`、`runCount=1`、0 子任务 |
-| 无 taskId `add_subtask` | PASS | 成功落到活跃调度任务 |
-| 3 子任务计划 | PASS | 3 个子任务，第一个自动 in_progress |
-| 无 taskId `check(completed)` | PASS | 带证据完成并自动接续下一子任务 |
-| 轮末未自检 | PASS | 活跃子任务 `autoFinalized=true`，任务 `needs_review`、`reviewRequired=true` |
-| `turn/start` 保留调度任务 | PASS | 新轮 `list` 仍有该任务，状态待复核 |
-| 未自检拒绝完成 | PASS | `set_status completed` 返回失败；全自动完成场景返回“Auto-finalized subtasks need a self-check with evidence…” |
-| 下一 occurrence 重置 | PASS | `runCount=2`、子任务清零、`history` 1 条且含上一轮 3 个子任务 |
-| 同 occurrence 重投 | PASS | 不重复重置，`runCount`/`history` 不变 |
-| 0 子任务轮末 | PASS | 任务 `needs_review`，`nextAction` 提示补 3–7 个子任务 |
-| PLAN INCOMPLETE 自状态 | PASS | 0 子任务时注入的 notice 含 “PLAN INCOMPLETE” 与 “no subtask planned” |
-| 05:30 场景重放 | PASS | 使用真实调度 id 与完整 prompt，只建 1 个子任务后轮末：任务标题为真实调度标题，状态 `needs_review`、`reviewRequired=true`、子任务 `autoFinalized=true` |
+1. **自状态 notice 频率六档可配置**：`low`(7) / `medium`(5) / `normal`(3，间隔可编辑) / `high`(2) / `off` / `always`。任务条上有循环按钮，处在“默认”档时旁边出现数字输入框可改间隔（1–50）；选择持久化到 `tasks.json.settings`，也可用 `set_notice_frequency` 工具设置。
+2. **子任务中途编辑**：`edit_subtask` 可改标题、完成标准、证据；客户端展开区每行有“编辑”，就地渲染表单，只提交真正变化的字段；改计划会让已答复的确认重新变回待确认。
+3. **任意位置插入子任务**：`add_subtask` 支持 `position: "start"|"end"`、`afterSubtaskId`、`beforeSubtaskId`；客户端每个子任务行有 ＋↑ / ＋↓，列表顶部有“在最前面插入”，底部保留追加。
+4. **0 子任务任务可展开**：展开按钮不再依赖 `total > 0`，因此空任务也能加第一个子任务。
 
-### 2.2 静态检查
+### 第三轮复核：R1–R5 与档位身份 bug
 
-| 项目 | 结果 | 证据 |
-| --- | --- | --- |
-| `node --check index.js` | PASS | 无语法错误 |
-| `node --check client.js` | PASS | 无语法错误 |
-| package.json / locale JSON | PASS（本次未改 locale JSON） | 版本 0.2.4 可解析 |
-| 无硬编码盘符 | PASS | Host 无 `C:\` / `E:\` 字面量；仅 Node 内置模块 |
-| 无 npm 依赖 / 无 node_modules | PASS | `package.json` 无 dependencies/devDependencies |
+| 编号 | 问题 | 修复 |
+|---|---|---|
+| R1 | 同一任务里可能同时渲染多个"新增子任务"表单 | 新增/编辑表单改为单归属（`withInsert`），每个插入位置只渲染一个表单；13 种插入顺序全部为 1 个表单 |
+| R2 | 工具提示词仍写"每 3 次调用"，与六档不符 | 提示词改为六档描述，并说明"已保存的 popup 偏好覆盖 Config 默认值" |
+| R3 | 重复提交同一新增请求会插入两条 | 引入 `requestId` 幂等：同 `requestId` 只插一次并回报"已存在"；客户端同 tick 双击只发一次请求 |
+| R4 | 交付包与文档停留在 0.3.0 | 升 `0.3.1` 并重建 zip 与 `.sha256` |
+| R5 | 两个回归脚本断言过期（v3 schema、定时复核携带、nextAction 文案） | 按现行设计重写 `test-migration.mjs` 与 `test-scheduled.mjs` |
+| 用户反馈 | 把"默认"档间隔改成 5 后显示"中频"，按钮点不动 | Host 持久化 `settings.noticePreset` 并新增 `currentPreset` 字段；客户端不再用间隔反查档位。旧数据用 `inferNoticePreset` 推断 |
 
-### 2.3 未覆盖/待确认
+### 第四轮复核：K1 / K3 / K4 / K2
 
-| 项目 | 状态 | 说明 |
-| --- | --- | --- |
-| Live Host 重载 | 待确认 | 源目录为 link 安装；本次未重启 DSH，不能仅凭文件修改断言运行中的 Host 已加载 0.2.4 |
-| Client UI 视觉 | 待确认 | 需刷新 Web 页面；本次未做 CUA 截图验收 |
-| 真实定时触发 | 待观察 | 下一次 05:30 触发后，任务应跨轮保留并显示待复核/已完成 |
+| 编号 | 问题 | 修复 |
+|---|---|---|
+| K1 | 新增失败后改走"插入"入口会复用失败请求的 `requestId`，宿主去重只比键不比负载且仍回 `ok:true`，客户端只看 `ok` 就关闭表单 → 子任务没写入、零提示 | 宿主 `add_subtask` 去重前先解析 `doneWhen`，键命中但标题/完成标准不同时返回 `ok:false` + "was already used … was NOT inserted"；客户端 `beginInsert` 每次重生成键，`saveAdd` 失败分支清空键 |
+| K3 | 只传 `noticeEvery` 不传 `preset` 时沿用旧档位名，档位名/按钮间隔/编辑器三值矛盾，下次失焦再把间隔静默改回去 | `set_notice_frequency` 写回时补 `normalEvery = next.normalEvery`；`normalizeSettings` 末尾做一致性收敛（固定档位用自身间隔，可编辑档位让 `normalEvery` 跟随 `noticeEvery`） |
+| K4 | 0.3.0 的 low=6 不在新档位表里，精确匹配失败回落 `normal`，迁移后显示"默认"且失焦一次就改成 3 | 新增 `LEGACY_PRESET_INTERVALS = { 6: 'low' }`，匹配失败先查旧别名再回落；客户端 `onBlur` 仅在草稿变化时才写 |
+| K2 | 频率保存失败时 `void store.setNoticeFrequency(...)` 丢弃 promise，不回滚草稿、不显示错误 | `cyclePreset` / `saveNormalEvery` 都改为 `async` + 判 `ok`：失败时回滚 `everyDraft` 到生效值并写 `everyError`；未改动时不发请求 |
 
-## 3. 对既有数据的影响
+### 第五轮复核：M1 / M2 / M2-b / B1
 
-- 数据文件版本从 2 升到 3；读取时 `normalizeTask` 为旧任务补 `kind: "manual"`、`reviewRequired: false`、`runCount: 1`、`history: []` 等。
-- 旧任务中已有 `autoFinalized` 子任务的，`reviewRequired` 会被置为 true；UI 显示“待复核”，不会当成已验证完成。
-- 旧定时任务（`notes` 为 `[scheduled-run:<id>]`）会解析出 `scheduleId`；因为旧任务没有 `occurrenceAt`，下一次同名 occurrence 到达时会归档旧子任务并重置，不会丢数据。
-- 不删除既有任务；仅 `turn/start` 对普通任务执行原有清理逻辑。
+| 编号 | 问题 | 修复 |
+|---|---|---|
+| M1 | 新增已提交但响应丢失后，用户在同一表单里改标题再重试，客户端保留旧 `requestId`，宿主新加的严格校验把它判成"旧键换内容"而反复拒绝，表单卡死到必须取消重开 | 客户端引入 `lastAddSent` 记录"这个键上次发的内容"：payload 完全一致时**复用旧键**（真正的重放仍被去重，不会插两条），标题或完成标准变了才**换新键**；`beginAdd`/`beginInsert`/`cancelEdit`/成功都重置；失败分支改为 `void store.refresh()`，让已提交项立刻现身；删除原先错放在 `saveEdit` 失败分支的键清理 |
+| M2 | 宿主的幂等比对在**新** `doneWhen` 为空时跳过比较，于是"清空完成标准再重试"返回 `ok:true`，客户端关表单，但存储仍是旧值 | 比较改为对称：`previousDoneWhen !== doneWhen`，任一侧为空也参与比较；不一致即 `ok:false` 并说明差异，存储不动 |
+| M2-b | 同一键、同一标题与完成标准，仅改插入位置（`position` / 锚点）仍被当成精确重放而 `ok:true` | 位置规范化为 `start` / `end` / `after:<id>` / `before:<id>` 参与指纹比对，并随子任务持久化为 `requestPlacement`；旧数据缺该字段时按 `end` 处理；失败消息逐项列出 title / doneWhen / placement 差异 |
+| B1 | 不带 `preset` 只带 `normalEvery`（或 `/action` 的 `noticeEvery`）时，档位从旧状态推导，请求的间隔可能被静默丢弃；回复里的 `Applied:` 只看"payload 有没有 preset"，于是出现"档位是 low 却提示 custom" | 无显式档位且带合法间隔时，一律视为切到 `normal` 并采用请求值；`Applied:` 与 `(custom)` 标记改为读**落盘后**的档位与实际间隔 |
 
-## 4. 可移植性
+## 2. 验证
 
-- Host 仅导入 `node:crypto`、`node:fs`、`node:os`、`node:path`。
-- Client 仅使用 DSH 提供的 `react` / `react-dom`；无新增第三方依赖。
-- 代码中没有 `C:\` / `E:\` 等硬编码盘符。
-- 数据路径按 profile 解析：`DSH_PROFILE_DIR/plugin-data/task-window-popup/` → `DSH_HOME/plugin-data/task-window-popup/` → `~/.dsh/task-window-popup/`；旧路径可读，首次保存迁移。
-- `schedule` 服务是可选依赖：用 `ctx.get('schedule')` 读取标题，服务不存在时回退到 prompt 推导，不影响安装。
-- 安装到其他电脑：
-  1. 解压 zip 到稳定目录；
-  2. DSH → 插件 → 添加插件 → 选择目录；
-  3. 或 `plugin_manager install_bundle`，target 填绝对路径；
-  4. 不需要 `pnpm install` / `node_modules` / 构建；
-  5. 刷新一次 Web 页面。
-- 本地安装是链接到目录；安装后不要移动或删除该目录。
+对当前源码快照（`index.js` SHA256 前缀 `32AEAE09AD5EB67F`、`client.js` `626EC3D8ECF95D39`）运行：
 
-## 5. 已知限制
+| 套件 | 结果 | 覆盖 |
+|---|---|---|
+| `test-data-layer.mjs` | 6/6 | profile 路径、损坏恢复、无备份不覆盖、原子写/备份、legacy 迁移、旧 autoFinalized 迁移 |
+| `test-lifecycle.mjs` | 9/9 | 确认跨轮、confirm 校验、待复核复核、定时复核携带、单条/批量提醒、误报防护、pending 启动、review notice、取消单个子任务、写失败 |
+| `test-state.mjs` | 1/1 | revision 短路（首包 909B → 无变化 89B）、空会话隔离 |
+| `test-031-fixes.mjs` | 12/12 | 六项遗留 + 次要项（回滚、迁移提示、写失败、needs_review 启动、会话隔离、提醒来源、子任务上限、notice 节流） |
+| `probe-insert-subtask.mjs` | 10/10 | 默认追加、start 插最前且不抢活动项、after/before 中途插入、磁盘顺序、三类非法位置拒绝、100 上限、客户端接线、空任务加首项 |
+| `test-migration.mjs` | 4/4 | v3 manual→v5、v3 scheduled→needs_review、v5 设置不被重置、legacy 迁入 profile |
+| `test-scheduled.mjs` | 13/13 | 下一 occurrence 重置+携带复核、同 occurrence 重投不重置、空计划、autoFinalized 拒绝完成、05:30 重放 |
+| `test-preset-identity.mjs` | 5/5 | 改默认间隔为 5 后仍为 normal、medium 可独立选中、档位重启保留、旧数据推断、未知档位回退 |
+| `probe-r23.mjs` / `probe-r3-client.mjs` | 5+3 | 提示词六档、各档 cadence、requestId 幂等（并发/不同/重启/缺省）、客户端同 tick 双击去重 |
+| `probe-append-render-r1.mjs` | 13/13 | 每种插入位置只渲染 1 个新增表单 |
+| `probe-k1-host.mjs` | 4/4 | 同键同负载重发不重复、同键不同负载 `ok:false` 且不落库、新键正常插入、复用旧键的插入入口同样被拒 |
+| `probe-r4-k1-e2e.mjs` / `probe-r4-k3-e2e.mjs` | 2/2 | 冻结快照的 K1 与 HTTP 静默丢弃均转为 NOT CONFIRMED（`silentDrop=false`、`httpSilentDrop=false`，`tierDesync=false`） |
+| `probe-r4-migrate-low.mjs` / `probe-r4-migrate-blur.mjs` | 6/6 + 2/2 | 六组旧设置在迁移后档位正确（low6→low/7）；迁移后失焦不再静默改值 |
+| `probe-k2-feedback.mjs` | 4/4 | 被拒的档位切换显示原因、被拒的间隔保存回滚到生效值、未改动失焦不发请求、成功保存保留草稿 |
+| `probe-r4-client-defects*.mjs` / `probe-r4-new-defects.mjs` | 0 缺陷 | 复核方客户端探针由 K1+K2 降为 `findings: []`；新缺陷探针输出 `NO NEW DEFECTS OBSERVED` |
+| `probe-r5-m1-e2e.mjs` | 由确认转否认 | 冻结 0.3.2 上报 `M1 CONFIRMED END-TO-END`；0.3.3 上报 `M1 NOT CONFIRMED`（`retryReusedKeyAndWasRejected=false`、`thirdStillRejected=false`），改标题后同一表单直接插入成功 |
+| `probe-r5-host.mjs` | 全部转绿 | `k1.residual` 三项由 `ok:true` 变为 `ok:false` 且 `storedDoneWhenAfter` 仍为 `must keep`；`k1.verdict` 三项仍全 true（精确重放仍去重）；`k3FreshNormalOnly` 由 `every:3` 变为 `every:9`、`k3.http.normalEveryOnly4` 由 `every:7/preset:low` 变为 `every:4/preset:normal`，两处文案均为 `Applied: normal (editable, every N)`；`k3.verdict` 六项全 true |
+| `probe-r5-client.mjs` | 全部转绿 | `k1Client.verdict` 中 `retryWithChangedTitleReusesKey=false`、`thirdStillSameKey=false`，其余四项保持 true；`editFailureClearedUnrelatedAddKey=false`；`k2Client.verdict` 六项全 true |
+| `probe-m2-fingerprint.mjs` | 通过 | M2（清空/反向改完成标准被拒、存储不变）、M2-b（`beforeSubtaskId` 与 `position:"start"` 被拒、显式 `end` 仍去重）、旧记录缺 `requestPlacement` 按 `end` 重放 |
 
-1. **不能保证实时自检**：0.2.4 增加了 `PLAN INCOMPLETE` 提示与“待复核”最终状态，但没有硬门禁阻止模型连续 5 分钟不调用 `check`；它仍可能在轮末才更新。需要更强保证时，应增加可选的硬门禁/外部验证器。
-2. **证据质量仍由模型提供**：插件只校验 evidence 非空，不能验证其真实性；关键任务需要用户或独立验证器。
-3. **确认跨轮**：普通任务仍会在下一轮被清理，确认结果不能跨轮保留；定时任务因持久化可保留到下一 occurrence。关键决策建议 `ask_user_question`。
-4. **自状态 token 成本**：每个非任务工具结果一条 notice；长任务累计明显，当前无降频 Config。
-5. **UI 视觉**：新增待复核橙色状态、自动任务徽标、未自检徽标；需刷新页面确认实际样式。
-6. **数据路径**：Desktop Host 未暴露 profile 环境变量时仍回退 legacy 路径；多 profile 隔离依赖 Host 提供变量。
+另有 `probe-edit-subtask.mjs` 7/7、`probe-client-edit-ui.mjs` 8/8、`probe-client-add.mjs` 4/4、`probe-reminder*.mjs`、`probe-notice-mode.mjs`、`probe-notice-rate.mjs`（六档实测 3/4/6/7/0/12 条，含自定义间隔与旧值迁移）、`probe-b1.mjs`（24 组越权写全部拒绝）。
 
-## 6. 交付清单
+`index.js` 与 `client.js` 均通过 `node --check`。
 
-- `task-window-popup/`：可安装源目录
-- `task-window-popup.zip`：移植包
-- `task-window-popup.zip.sha256`：外部校验和
-- `README.md`：使用、安装、数据路径、兼容性
+## 3. 真实 Host 状态
+
+- `plugin_manager set_plugin` 返回 `application: applied`；Host 已加载当前源码。
+- 实际数据目录：`C:\Users\job_p\.dsh\profiles\desktop\plugin-data\task-window-popup\tasks.json`（数据版本 5，含 `settings.noticeMode`、`noticeEvery`、`normalEvery`、`noticePreset`）。
+- legacy 文件 `C:\Users\job_p\.dsh\task-window-popup\tasks.json`（version 3）保留为回滚备份。
+- 注意：客户端改动需要刷新一次 Web 页面才能看到新 UI。
+
+## 4. 与 0.3.0 / 0.3.1 / 0.3.2 交付包的差异
+
+`task-window-popup.zip` 已重建为 0.3.3，SHA256 见 `task-window-popup.zip.sha256`。0.3.0 的旧包（`cd914e47…a688b2`）、0.3.1 的旧包（`d495f4c4…b02659`）与 0.3.2 的旧包（`c25e8c3d…63a3`）都不再对应本源码。
+
+## 5. 陈旧探针说明
+
+`probe-append-render.mjs`、`probe-diag.mjs`、`probe-notice-policy.mjs` 三个探针在冻结的 0.3.1 与 0.3.2 快照上以完全相同的信息失败，属历史遗留、不代表本次回归：
+
+- `probe-append-render.mjs` 的期望值是 0.3.0 重复渲染 bug 的计数（如"底部追加 2 个表单"），该 bug 在 0.3.1 已修，替代品是 `probe-append-render-r1.mjs`（13/13 通过）。
+- `probe-diag.mjs` 是临时诊断脚本，在 `tools.register` 未触发时直接读 `tool.execute`。
+- `probe-notice-policy.mjs` 断言提示词含固定文案 `every 3 tool calls`，该文案在档位化之后已移除。
+
+## 6. 已知限制
+
+1. 证据仍只校验非空，不能验证真实性；关键任务需用户或独立验证器确认。
+2. 待确认/待复核任务跨轮保留，极端情况下会累积；可 `delete`，后续可加自动归档。
+3. 多个 Host 同时写同一 profile 仍可能后写覆盖（无跨进程锁）。
+4. 客户端 UI 仅做语法与接线级验证，尚未做真实鼠标点击的视觉验收。
+5. notice 节流基于调用计数，长任务里仍会有周期性注入；需要彻底静默可选 `off`。六档的间隔是固定的（7/5/3/2），只有“默认”档开放自定义 1–50。
+6. `/state` 的 revision 以全局 `updatedAt` 为准，其他会话写入会让当前会话多刷新一次。
+
+## 7. 交付清单
+
+- `task-window-popup/`：源目录（index.js、client.js、package.json、cordis.patch.yml、locale、icon.svg）
+- `README.md`：使用 / 数据 / 兼容 / 性能 / 工具 / 验证 / 限制
 - `DELIVERY_CHECK.md`：本报告
+- 回归脚本：`E:\deepseek_harness\temp\_eval\twp-032-live-tests\`（直接指向 live 源码 `E:\deepseek_harness\temp\task-window-popup`；由复核方的 0.3.2 探针套件复制并改路径而来，另加本轮新增的 `probe-m2-fingerprint.mjs`）
+
+## 8. 全量回归说明
+
+`E:\deepseek_harness\temp\twp-investigate`（30 个脚本）与 `E:\deepseek_harness\temp\_eval\twp-032-live-tests`（52 个脚本）共 82 个 `.mjs`：**78 个 exit 0**，复核方列出的官方 11 套全部通过。剩余 4 个失败均已核实与本轮改动无关：
+
+| 脚本 | 情况 |
+|---|---|
+| `twp-investigate\inspect-new-session.mjs` | 硬编码读取一条历史会话的 `session.v4.jsonl.zstd`，该文件已不存在（ENOENT）；一次性取证脚本 |
+| `probe-append-render.mjs` | 在冻结的 0.3.2 快照上抛完全相同的 `unexpected form count`；期望值是 0.3.0 重复渲染 bug 的计数 |
+| `probe-diag.mjs` | 两个快照上都报 `TypeError: Cannot read properties of undefined (reading 'execute')`；临时诊断脚本 |
+| `probe-notice-policy.mjs` | 两个快照上都报 `Error: unexpected prompt: no every-3 claim`；断言的是档位化之前已移除的固定文案 |
+
+另：`probe-r3-client.mjs`（`wp-investigate` 与 `wp-032-live-tests` 各一份）原本硬匹配源码文本 `addRequestId.current = 'add_'`，本轮改为由 `newAddRequestId()` 生成后该静态断言失效；已更新为接受两种写法并额外断言助手存在，两份均恢复 exit 0，未放宽任何行为断言。

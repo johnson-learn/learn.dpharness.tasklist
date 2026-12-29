@@ -1,14 +1,14 @@
 {
   "name": "dsh-task-window-popup",
-  "version": "0.2.4",
+  "version": "0.3.3",
   "private": true,
   "type": "module",
   "license": "MIT",
   "engines": {
     "node": ">=20"
   },
-  "dshCompatibility": "0.2.2-rc.5",
-  "description": "A task list above the composer with a persistent self-state, scheduled-task history, needs_review for unchecked work, active subtask, doneWhen, evidence, and a check action. It injects a self-state notice after each tool result, requires evidence for completion, and remains portable with no npm dependencies.",
+  "dshCompatibility": ">=0.2.2-rc.5 <0.5.0",
+  "description": "A task list above the composer with a persistent self-state, cross-turn confirmation/review handling, scheduled-task history, a version-tolerant reminder adapter, recoverable atomic state, and revision-based polling. No npm dependencies.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

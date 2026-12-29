@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
       dockEmpty: '暂无任务',
       toggleSubtasks: '展开/收起子任务',
       loading: '加载中…',
-      loadError: '读取任务失败：',
+      loadError: '读取任务失败',
       retry: '重试',
       statusPending: '待开始',
       statusInProgress: '进行中',
@@ -25,6 +25,32 @@ window.__ModuleLoader__.load({
       reviewRequired: '未自检',
       scheduledTask: '自动',
       runCount: '第 {count} 次',
+      userConfirmed: '用户确认',
+      noticeFrequency: '自状态频率',
+      noticeFreqOff: '关闭',
+      noticeFreqLow: '低频',
+      noticeFreqMedium: '中频',
+      noticeFreqNormal: '默认',
+      noticeFreqHigh: '高频',
+      noticeFreqAlways: '每次',
+      noticeEveryHint: '默认档每几次调用注入一次（1–50）',
+      noticeEveryInvalid: '请输入 1–50 的整数',
+      noticeEverySaveFailed: '保存失败，已恢复为当前生效值',
+      editSubtask: '编辑',
+      saveEdit: '保存',
+      cancelEdit: '取消',
+      editTitle: '子任务标题',
+      editDoneWhen: '完成标准',
+      editEvidence: '证据',
+      titleRequired: '子任务标题不能为空。',
+      saveFailed: '保存失败。',
+      addSubtask: '新增子任务',
+      addSubtaskSave: '添加',
+      insertAbove: '在此项之前插入子任务',
+      insertBelow: '在此项之后插入子任务',
+      insertAtTop: '在最前面插入子任务',
+      newSubtaskTitle: '新子任务标题',
+      newSubtaskDoneWhen: '完成标准（可选）',
       confirmTask: '确认',
       subtaskProgress: '子任务',
       activeSubtask: '当前子任务',
@@ -60,7 +86,7 @@ window.__ModuleLoader__.load({
       dockEmpty: 'No tasks',
       toggleSubtasks: 'Toggle subtasks',
       loading: 'Loading…',
-      loadError: 'Could not load tasks: ',
+      loadError: 'Could not load tasks',
       retry: 'Retry',
       statusPending: 'Pending',
       statusInProgress: 'In progress',
@@ -71,6 +97,32 @@ window.__ModuleLoader__.load({
       reviewRequired: 'Not self-checked',
       scheduledTask: 'Auto',
       runCount: 'Run {count}',
+      userConfirmed: 'User confirmed',
+      noticeFrequency: 'Self-state rate',
+      noticeFreqOff: 'Off',
+      noticeFreqLow: 'Low',
+      noticeFreqMedium: 'Medium',
+      noticeFreqNormal: 'Default',
+      noticeFreqHigh: 'High',
+      noticeFreqAlways: 'Every',
+      noticeEveryHint: 'Calls between default-tier notices (1–50)',
+      noticeEveryInvalid: 'Enter an integer from 1 to 50',
+      noticeEverySaveFailed: 'Save failed; restored the current value',
+      editSubtask: 'Edit',
+      saveEdit: 'Save',
+      cancelEdit: 'Cancel',
+      editTitle: 'Subtask title',
+      editDoneWhen: 'Done when',
+      editEvidence: 'Evidence',
+      titleRequired: 'A subtask title cannot be empty.',
+      saveFailed: 'Could not save.',
+      addSubtask: 'Add subtask',
+      addSubtaskSave: 'Add',
+      insertAbove: 'Insert a subtask before this one',
+      insertBelow: 'Insert a subtask after this one',
+      insertAtTop: 'Insert a subtask at the top',
+      newSubtaskTitle: 'New subtask title',
+      newSubtaskDoneWhen: 'Done when (optional)',
       confirmTask: 'Confirm',
       subtaskProgress: 'Subtasks',
       activeSubtask: 'Active subtask',
@@ -244,6 +296,7 @@ window.__ModuleLoader__.load({
 }
 .twp-inline {
   box-sizing: border-box;
+  position: relative;
   flex: none;
   overflow: hidden;
   margin: 0 auto;
@@ -263,7 +316,7 @@ window.__ModuleLoader__.load({
 }
 .twp-inline-body { display: flex; flex-direction: column; gap: 8px; padding: 6px 12px; }
 .twp-inline-header {
-  display: flex; align-items: center; gap: 10px; width: 100%; padding: 0;
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 0 44px 0 0;
   border: none; background: transparent; text-align: left; cursor: pointer;
 }
 .twp-inline-header:focus-visible {
@@ -310,7 +363,6 @@ window.__ModuleLoader__.load({
 .twp-inline-expand:focus-visible {
   outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; border-radius: 4px;
 }
-.twp-inline-expand-spacer { width: 16px; height: 16px; flex: none; }
 .twp-inline-subs { display: flex; flex-direction: column; gap: 4px; padding: 2px 0 2px 26px; }
 .twp-inline-sub {
   display: flex; align-items: flex-start; gap: 6px; min-width: 0;
@@ -348,6 +400,49 @@ window.__ModuleLoader__.load({
   flex: none; font-size: 10px; line-height: 14px;
   color: var(--dsw-alias-state-warn-primary);
 }
+.twp-inline-sub-edit {
+  flex: none; font-size: 10px; line-height: 14px; padding: 0 5px; cursor: pointer;
+  border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1);
+  background: transparent; color: var(--dsw-alias-label-tertiary);
+  opacity: 0; transition: opacity 120ms ease;
+}
+.twp-inline-sub-ins {
+  flex: none; font-size: 10px; line-height: 14px; padding: 0 4px; cursor: pointer;
+  border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1);
+  background: transparent; color: var(--dsw-alias-label-tertiary);
+  opacity: 0; transition: opacity 120ms ease;
+}
+.twp-inline-sub:hover .twp-inline-sub-edit,
+.twp-inline-sub:hover .twp-inline-sub-ins,
+.twp-inline-sub-edit:focus-visible,
+.twp-inline-sub-ins:focus-visible { opacity: 1; }
+.twp-inline-sub-edit:hover { color: var(--dsw-alias-label-primary); }
+.twp-inline-sub-ins:hover {
+  color: var(--dsw-alias-brand-primary);
+  border-color: var(--dsw-alias-brand-primary);
+}
+.twp-edit-row { align-items: stretch; }
+.twp-edit-form { display: flex; flex: 1 1 auto; flex-direction: column; gap: 4px; min-width: 0; }
+.twp-edit-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.twp-edit-label { font-size: 10px; line-height: 14px; color: var(--dsw-alias-label-tertiary); }
+.twp-edit-input {
+  box-sizing: border-box; width: 100%; padding: 3px 6px; font: inherit; font-size: 12px;
+  color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1);
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px;
+}
+.twp-edit-input:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px;
+}
+.twp-edit-textarea { resize: vertical; min-height: 38px; font-family: inherit; }
+.twp-edit-error { font-size: 10px; line-height: 14px; color: var(--dsw-alias-state-error-primary); }
+.twp-edit-actions { display: flex; gap: 6px; }
+.twp-edit-row-new { padding-top: 2px; }
+.twp-inline-add {
+  align-self: flex-start; margin-top: 2px; padding: 0; cursor: pointer;
+  border: 0; background: transparent; font-size: 11px; line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.twp-inline-add:hover { color: var(--dsw-alias-brand-primary); }
 .twp-inline-dot { display: grid; flex: none; place-items: center; width: 16px; height: 16px; }
 .twp-inline-dot::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); }
 .twp-inline-dot-progress::before { background: var(--dsw-alias-brand-primary); }
@@ -382,6 +477,41 @@ window.__ModuleLoader__.load({
   flex: none; font-size: 9px; line-height: 14px; padding: 0 5px;
   border-radius: 999px; color: var(--dsw-alias-state-warn-primary);
   border: 1px solid var(--dsw-alias-state-warn-primary);
+}
+.twp-inline-confirm {
+  flex: none; max-width: 220px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; font-size: 9px; line-height: 14px; padding: 0 5px;
+  border-radius: 999px; color: var(--dsw-alias-state-success-primary);
+  border: 1px solid var(--dsw-alias-state-success-primary);
+}
+.twp-inline-load-error { color: var(--dsw-alias-state-error-primary); }
+.twp-inline-freqbar {
+  position: absolute; top: 6px; right: 12px; z-index: 2;
+  display: flex; align-items: center; gap: 4px;
+}
+.twp-inline-freq {
+  font-size: 9px; line-height: 14px; padding: 0 6px; cursor: pointer;
+  border-radius: 999px; border: 1px solid var(--dsw-alias-border-l1);
+  background: transparent; color: var(--dsw-alias-label-tertiary); white-space: nowrap;
+}
+.twp-inline-freq:hover { color: var(--dsw-alias-label-primary); }
+.twp-inline-freq-off {
+  color: var(--dsw-alias-state-error-primary);
+  border-color: var(--dsw-alias-state-error-primary);
+}
+.twp-inline-freq-high { color: var(--dsw-alias-state-success-primary); }
+.twp-inline-freq-always { color: var(--dsw-alias-state-success-primary); font-weight: 600; }
+.twp-inline-freq-medium { color: var(--dsw-alias-label-secondary); }
+.twp-inline-every {
+  width: 40px;
+  font-size: 10px; line-height: 14px; padding: 0 4px; text-align: center;
+  border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-base, transparent); color: var(--dsw-alias-label-secondary);
+}
+.twp-inline-every-invalid { border-color: var(--dsw-alias-state-error-primary); }
+.twp-inline-every-error {
+  position: absolute; top: 24px; right: 12px; z-index: 2;
+  font-size: 9px; color: var(--dsw-alias-state-error-primary); white-space: nowrap;
 }
 .twp-inline-empty { color: var(--dsw-alias-label-secondary); font-size: 12px; padding: 2px 0; }
 .twp-overlay {
@@ -424,7 +554,18 @@ window.__ModuleLoader__.load({
           activeConfirmId: null,
           loading: true,
           error: null,
+          loadError: '',
           updatedAt: 0,
+          settings: { noticeMode: 'throttled', noticeEvery: 3 },
+          currentPreset: 'normal',
+          noticePresets: [
+            { id: 'low', every: 7, editable: false },
+            { id: 'medium', every: 5, editable: false },
+            { id: 'normal', every: 3, editable: true },
+            { id: 'high', every: 2, editable: false },
+            { id: 'off', every: 3, editable: false },
+            { id: 'always', every: 3, editable: false },
+          ],
         },
         listeners: new Set(),
         dismissed: new Map(),
@@ -445,9 +586,11 @@ window.__ModuleLoader__.load({
         },
 
         stateUrl() {
+          const revision = Number(store.state.updatedAt) || 0
+          const suffix = revision > 0 ? `&rev=${revision}` : ''
           return store.sessionId
-            ? `${API}/state?sessionId=${encodeURIComponent(store.sessionId)}`
-            : `${API}/state`
+            ? `${API}/state?sessionId=${encodeURIComponent(store.sessionId)}${suffix}`
+            : `${API}/state${revision > 0 ? `?rev=${revision}` : ''}`
         },
 
         setSession(sessionId) {
@@ -464,6 +607,9 @@ window.__ModuleLoader__.load({
             activeConfirmId: null,
             loading: true,
             error: null,
+            loadError: '',
+            updatedAt: 0,
+            currentPreset: 'normal',
           }
           store.notify()
           if (next !== '') void store.refresh()
@@ -489,6 +635,10 @@ window.__ModuleLoader__.load({
               throw new Error((body && body.message) || `HTTP ${response.status}`)
             }
             if (generation !== store.generation) return
+            if (body.unchanged === true) {
+              store.emit({ loading: false, error: null, loadError: body.loadError || '' })
+              return
+            }
             store.apply(body)
           } catch (error) {
             if (generation === store.generation) {
@@ -533,7 +683,19 @@ window.__ModuleLoader__.load({
             activeConfirmId,
             loading: false,
             error: null,
+            loadError: typeof body.loadError === 'string' ? body.loadError : '',
             updatedAt: Number(body.updatedAt) || Date.now(),
+            settings:
+              body.settings !== null && typeof body.settings === 'object'
+                ? body.settings
+                : store.state.settings,
+            currentPreset:
+              typeof body.currentPreset === 'string' && body.currentPreset !== ''
+                ? body.currentPreset
+                : store.state.currentPreset,
+            noticePresets: Array.isArray(body.noticePresets)
+              ? body.noticePresets
+              : store.state.noticePresets,
           }
           store.notify()
         },
@@ -571,6 +733,14 @@ window.__ModuleLoader__.load({
           if (typeof taskId !== 'string' || taskId === '') return
           store.dismissed.delete(taskId)
           store.emit({ activeConfirmId: taskId })
+        },
+
+        async setNoticeFrequency(preset, extra) {
+          const payload =
+            extra !== null && typeof extra === 'object' ? { preset, ...extra } : { preset }
+          const body = await store.action('set_notice_frequency', payload)
+          if (body.ok !== true) return body
+          return body
         },
 
         closeConfirm(taskId) {
@@ -836,6 +1006,242 @@ window.__ModuleLoader__.load({
         ? activeTask.subtasks.find((sub) => sub.status === 'in_progress')
         : null
 
+      // Which of the six presets matches the persisted setting.
+      const settings = snapshot.settings || {}
+      const normalEvery = Number(settings.normalEvery) || 3
+      const presetTiers = Array.isArray(snapshot.noticePresets) && snapshot.noticePresets.length > 0
+        ? snapshot.noticePresets
+        : [
+            { id: 'low', every: 7, editable: false },
+            { id: 'medium', every: 5, editable: false },
+            { id: 'normal', every: normalEvery, editable: true },
+            { id: 'high', every: 2, editable: false },
+            { id: 'off', every: 3, editable: false },
+            { id: 'always', every: 3, editable: false },
+          ]
+      const currentPreset =
+        // The selected tier comes from the server. Deriving it from the interval
+        // breaks as soon as the editable default is retuned to a value another tier
+        // already uses (5 collides with "medium"), which showed the wrong tier and
+        // made the cycle button appear stuck between two labels.
+        typeof snapshot.currentPreset === 'string' && snapshot.currentPreset !== ''
+          ? snapshot.currentPreset
+          : settings.noticeMode === 'off'
+            ? 'off'
+            : settings.noticeMode === 'always'
+              ? 'always'
+              : (presetTiers.find(
+                  (tier) =>
+                    tier.id !== 'off' &&
+                    tier.id !== 'always' &&
+                    tier.every === Number(settings.noticeEvery),
+                ) || { id: 'normal' }).id
+      const presetLabels = {
+        low: t('noticeFreqLow'),
+        medium: t('noticeFreqMedium'),
+        normal: t('noticeFreqNormal'),
+        high: t('noticeFreqHigh'),
+        off: t('noticeFreqOff'),
+        always: t('noticeFreqAlways'),
+      }
+      const [everyDraft, setEveryDraft] = React.useState(String(normalEvery))
+      const [everyError, setEveryError] = React.useState('')
+      React.useEffect(() => {
+        setEveryDraft(String(normalEvery))
+        setEveryError('')
+      }, [normalEvery])
+      const cyclePreset = async () => {
+        const order = ['low', 'medium', 'normal', 'high', 'off', 'always']
+        const next = order[(order.indexOf(currentPreset) + 1) % order.length]
+        setEveryError('')
+        const body = await store.setNoticeFrequency(next)
+        if (body === null || body.ok !== true) {
+          // A refused tier change must not look applied: the button keeps showing the
+          // tier that is still running and the reason appears next to the editor.
+          setEveryError((body && body.message) || t('noticeEverySaveFailed'))
+        }
+      }
+      const saveNormalEvery = async () => {
+        const value = Number(everyDraft)
+        if (!Number.isInteger(value) || value < 1 || value > 50) {
+          setEveryError(t('noticeEveryInvalid'))
+          return
+        }
+        // Only a real change is a write: saving an untouched field would let a stale
+        // draft retune the interval the user never edited.
+        if (value === Number(normalEvery)) {
+          setEveryError('')
+          setEveryDraft(String(normalEvery))
+          return
+        }
+        setEveryError('')
+        const body = await store.setNoticeFrequency('normal', { normalEvery: value })
+        if (body === null || body.ok !== true) {
+          // The host refused the write: say so and put the field back to the value
+          // that is actually running, instead of showing a number that never applied.
+          setEveryDraft(String(normalEvery))
+          setEveryError((body && body.message) || t('noticeEverySaveFailed'))
+        }
+      }
+
+      // Inline subtask editing: one row at a time, so the panel stays compact.
+      const [editing, setEditing] = React.useState(null)
+      const [draft, setDraft] = React.useState({ title: '', doneWhen: '', evidence: '' })
+      const [saving, setSaving] = React.useState(false)
+      // A ref lock, not the `saving` state: React state commits asynchronously, so two
+      // clicks in the same tick would both pass a state-only guard and send two writes.
+      const savingRef = React.useRef(false)
+      const addRequestId = React.useRef('')
+      // What the current key was last sent with. A retry that changes any of these
+      // is a different request, not a replay, and must carry a fresh key.
+      const lastAddSent = React.useRef(null)
+      const newAddRequestId = () =>
+        'add_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
+      const resetAddRequest = () => {
+        addRequestId.current = ''
+        lastAddSent.current = null
+      }
+      const [editError, setEditError] = React.useState('')
+      const beginEdit = (task, sub) => {
+        setEditing({ taskId: task.id, subtaskId: sub.id })
+        setDraft({
+          title: sub.title || '',
+          doneWhen: sub.doneWhen || '',
+          evidence: sub.evidence || '',
+        })
+        setEditError('')
+      }
+      const beginAdd = (task) => {
+        // Each new form gets a fresh idempotency key, so a double-submit of the same
+        // form collapses to one subtask while a later, separate add still inserts.
+        resetAddRequest()
+        addRequestId.current = newAddRequestId()
+        setEditing({
+          taskId: task.id,
+          subtaskId: 'new',
+          attempt: (editing && editing.attempt ? editing.attempt : 0) + 1,
+        })
+        setDraft({ title: '', doneWhen: '', evidence: '' })
+        setEditError('')
+      }
+      // 'end' appends, 'start' goes first, or anchor relative to a subtask.
+      const beginInsert = (task, position, anchorId) => {
+        // A new form means a new request: without this the key left over from a
+        // FAILED add would be reused, and the host would dedupe a different subtask
+        // against the earlier attempt while reporting success.
+        resetAddRequest()
+        addRequestId.current = newAddRequestId()
+        setEditing({
+          taskId: task.id,
+          subtaskId: 'new',
+          position,
+          anchorId: anchorId || '',
+          attempt: (editing && editing.attempt ? editing.attempt : 0) + 1,
+        })
+        setDraft({ title: '', doneWhen: '', evidence: '' })
+        setEditError('')
+      }
+      const cancelEdit = () => {
+        setEditing(null)
+        setEditError('')
+        resetAddRequest()
+      }
+      const saveEdit = async (task, sub) => {
+        if (savingRef.current) return
+        const patch = {}
+        if (draft.title.trim() !== (sub.title || '')) patch.title = draft.title.trim()
+        if (draft.doneWhen.trim() !== (sub.doneWhen || '')) patch.doneWhen = draft.doneWhen.trim()
+        if (draft.evidence !== (sub.evidence || '')) patch.evidence = draft.evidence
+        if (Object.keys(patch).length === 0) {
+          cancelEdit()
+          return
+        }
+        if (patch.title !== undefined && patch.title === '') {
+          setEditError(t('titleRequired'))
+          return
+        }
+        savingRef.current = true
+        setSaving(true)
+        let body = null
+        try {
+          body = await store.action('edit_subtask', {
+            taskId: task.id,
+            subtaskId: sub.id,
+            ...patch,
+          })
+        } finally {
+          savingRef.current = false
+          setSaving(false)
+        }
+        if (body === null || body.ok !== true) {
+          setEditError((body && body.message) || t('saveFailed'))
+          return
+        }
+        cancelEdit()
+      }
+      const saveAdd = async (task) => {
+        if (savingRef.current) return
+        const title = draft.title.trim()
+        if (title === '') {
+          setEditError(t('titleRequired'))
+          return
+        }
+        savingRef.current = true
+        setSaving(true)
+        const placement =
+          editing !== null && editing.subtaskId === 'new'
+            ? editing.position === 'after' && editing.anchorId
+              ? { afterSubtaskId: editing.anchorId }
+              : editing.position === 'before' && editing.anchorId
+                ? { beforeSubtaskId: editing.anchorId }
+                : editing.position === 'start'
+                  ? { position: 'start' }
+                  : {}
+            : {}
+        let body = null
+        const doneWhen = draft.doneWhen.trim()
+        // Key lifecycle for an ambiguous failure (the request may have reached the
+        // host before the response was lost):
+        //  - an unchanged payload keeps the key, so a real replay is deduped instead
+        //    of inserting a duplicate;
+        //  - a changed title or doneWhen is a DIFFERENT request and gets a new key,
+        //    otherwise the host would reject it forever as a stale key.
+        const previous = lastAddSent.current
+        if (
+          previous !== null &&
+          previous.requestId === addRequestId.current &&
+          (previous.title !== title || previous.doneWhen !== doneWhen)
+        ) {
+          addRequestId.current = ''
+        }
+        if (addRequestId.current === '') addRequestId.current = newAddRequestId()
+        const requestId = addRequestId.current
+        lastAddSent.current = { requestId, title, doneWhen, placement: JSON.stringify(placement) }
+        try {
+          body = await store.action('add_subtask', {
+            taskId: task.id,
+            title,
+            doneWhen,
+            requestId,
+            ...placement,
+          })
+        } finally {
+          savingRef.current = false
+          setSaving(false)
+        }
+        if (body === null || body.ok !== true) {
+          setEditError((body && body.message) || t('saveFailed'))
+          // The commit may have landed before the response was lost; refresh so the
+          // user can see that the earlier attempt actually succeeded.
+          void store.refresh()
+          return
+        }
+        // Retire the key after a successful insert: reusing it for the NEXT genuine add
+        // would make the host dedupe a new subtask against the one just created.
+        resetAddRequest()
+        cancelEdit()
+      }
+
       const toggleTask = (taskId) => {
         setExpandedTasks((current) => {
           const next = new Set(current)
@@ -916,6 +1322,60 @@ window.__ModuleLoader__.load({
               : null,
             h('span', { className: 'twp-inline-chevron' }, h(Chevron, { collapsed })),
           ),
+          h(
+            'div',
+            { className: 'twp-inline-freqbar' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'twp-inline-freq twp-inline-freq-' + currentPreset,
+                title:
+                  t('noticeFrequency') +
+                  '：' +
+                  presetLabels[currentPreset] +
+                  (currentPreset === 'off' || currentPreset === 'always'
+                    ? ''
+                    : '（每 ' + (settings.noticeEvery ?? '') + ' 次调用）'),
+                'aria-label': t('noticeFrequency') + '：' + presetLabels[currentPreset],
+                onClick: (event) => {
+                  if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+                  void cyclePreset()
+                },
+              },
+              presetLabels[currentPreset],
+            ),
+            currentPreset === 'normal'
+              ? h('input', {
+                  type: 'number',
+                  className:
+                    'twp-inline-every' + (everyError !== '' ? ' twp-inline-every-invalid' : ''),
+                  min: 1,
+                  max: 50,
+                  step: 1,
+                  value: everyDraft,
+                  title: t('noticeEveryHint'),
+                  'aria-label': t('noticeEveryHint'),
+                  onClick: (event) => {
+                    if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+                  },
+                  onChange: (event) => {
+                    setEveryDraft(event.target.value)
+                    setEveryError('')
+                  },
+                  onKeyDown: (event) => {
+                    if (event.key === 'Enter') {
+                      if (typeof event.preventDefault === 'function') event.preventDefault()
+                      void saveNormalEvery()
+                    }
+                  },
+                  onBlur: () => void saveNormalEvery(),
+                })
+              : null,
+          ),
+          everyError !== ''
+            ? h('span', { className: 'twp-inline-every-error' }, everyError)
+            : null,
           activeSub
             ? h(
                 'div',
@@ -955,6 +1415,13 @@ window.__ModuleLoader__.load({
                       ),
                     )
                   : null,
+                snapshot.loadError
+                  ? h(
+                      'div',
+                      { className: 'twp-inline-error twp-inline-load-error' },
+                      h('span', null, t('loadError') + '：' + snapshot.loadError),
+                    )
+                  : null,
                 snapshot.loading && sorted.length === 0 && !snapshot.error
                   ? h('div', { className: 'twp-inline-empty' }, t('loading'))
                   : null,
@@ -983,6 +1450,97 @@ window.__ModuleLoader__.load({
                               ? ' twp-inline-dot-cancelled'
                               : ''
                     const expanded = expandedTasks.has(task.id)
+                    // Where a new subtask lands: top, after/before an anchor, or the end.
+                    const addingHere =
+                      editing !== null && editing.taskId === task.id && editing.subtaskId === 'new'
+                    const anchorIndex =
+                      addingHere && editing.anchorId
+                        ? subtasks.findIndex((sub) => sub.id === editing.anchorId)
+                        : -1
+                    const insertIndex = !addingHere
+                      ? -1
+                      : editing.position === 'start'
+                        ? 0
+                        : editing.position === 'before' && anchorIndex !== -1
+                          ? anchorIndex
+                          : editing.position === 'after' && anchorIndex !== -1
+                            ? anchorIndex + 1
+                            : subtasks.length
+                    const newRow = addingHere
+                      ? h(
+                          'div',
+                          {
+                            key: 'new-subtask',
+                            className: 'twp-inline-sub twp-edit-row twp-edit-row-new',
+                          },
+                          h(
+                            'div',
+                            { className: 'twp-edit-form' },
+                            h(
+                              'label',
+                              { className: 'twp-edit-field' },
+                              h('span', { className: 'twp-edit-label' }, t('newSubtaskTitle')),
+                              h('input', {
+                                className: 'twp-edit-input',
+                                type: 'text',
+                                value: draft.title,
+                                placeholder: t('newSubtaskTitle'),
+                                disabled: saving,
+                                autoFocus: true,
+                                onChange: (event) =>
+                                  setDraft((current) => ({ ...current, title: event.target.value })),
+                              }),
+                            ),
+                            h(
+                              'label',
+                              { className: 'twp-edit-field' },
+                              h('span', { className: 'twp-edit-label' }, t('newSubtaskDoneWhen')),
+                              h('textarea', {
+                                className: 'twp-edit-input twp-edit-textarea',
+                                value: draft.doneWhen,
+                                rows: 2,
+                                placeholder: t('newSubtaskDoneWhen'),
+                                disabled: saving,
+                                onChange: (event) =>
+                                  setDraft((current) => ({ ...current, doneWhen: event.target.value })),
+                              }),
+                            ),
+                            editError ? h('div', { className: 'twp-edit-error' }, editError) : null,
+                            h(
+                              'div',
+                              { className: 'twp-edit-actions' },
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'twp-btn twp-dock-btn',
+                                  disabled: saving,
+                                  onClick: () => void saveAdd(task),
+                                },
+                                saving ? t('loading') : t('addSubtaskSave'),
+                              ),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'twp-btn twp-dock-btn',
+                                  disabled: saving,
+                                  onClick: cancelEdit,
+                                },
+                                t('cancelEdit'),
+                              ),
+                            ),
+                          ),
+                        )
+                      : null
+                    // The new-row form is rendered by exactly one owner: the item at
+                    // `insertIndex` renders it above itself, and insertIndex === length
+                    // (append) renders it once after the list. Emitting it "after" a row
+                    // as well would duplicate it for every index except 0.
+                    const withInsert = (subIndex, node) => {
+                      if (newRow === null || insertIndex !== subIndex) return node
+                      return h(React.Fragment, { key: node.key }, newRow, node)
+                    }
                     return h(
                       React.Fragment,
                       { key: task.id },
@@ -992,19 +1550,17 @@ window.__ModuleLoader__.load({
                           className: 'twp-inline-row' + (isAwaiting ? ' twp-inline-row-awaiting' : ''),
                         },
                         h('span', { className: 'twp-inline-dot' + dotClass }),
-                        total > 0
-                          ? h(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'twp-inline-expand',
-                                'aria-expanded': expanded,
-                                'aria-label': t('toggleSubtasks'),
-                                onClick: () => toggleTask(task.id),
-                              },
-                              h(Chevron, { collapsed: !expanded }),
-                            )
-                          : h('span', { className: 'twp-inline-expand-spacer', 'aria-hidden': 'true' }),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'twp-inline-expand',
+                            'aria-expanded': expanded,
+                            'aria-label': t('toggleSubtasks'),
+                            onClick: () => toggleTask(task.id),
+                          },
+                          h(Chevron, { collapsed: !expanded }),
+                        ),
                         task.kind === 'scheduled'
                           ? h(
                               'span',
@@ -1027,6 +1583,13 @@ window.__ModuleLoader__.load({
                         task.reviewRequired || status === 'needs_review'
                           ? h('span', { className: 'twp-inline-review' }, t('reviewRequired'))
                           : null,
+                        task.confirmation
+                          ? h(
+                              'span',
+                              { className: 'twp-inline-confirm' },
+                              t('userConfirmed') + '：' + (task.confirmation.label || task.confirmation.optionId),
+                            )
+                          : null,
                         isAwaiting
                           ? h(
                               'button',
@@ -1039,13 +1602,106 @@ window.__ModuleLoader__.load({
                             )
                           : null,
                       ),
-                      total > 0 && expanded
+                      expanded
                         ? h(
                             'div',
                             { className: 'twp-inline-subs' },
-                            subtasks.map((sub) => {
+                            !addingHere && subtasks.length > 0
+                              ? h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'twp-inline-add twp-inline-add-top',
+                                    onClick: () => beginInsert(task, 'start', ''),
+                                  },
+                                  '＋ ' + t('insertAtTop'),
+                                )
+                              : null,
+                            subtasks.map((sub, subIndex) => {
                               const subStatus = sub.status || (sub.done ? 'completed' : 'pending')
-                              return h(
+                              const isEditing =
+                                editing !== null &&
+                                editing.taskId === task.id &&
+                                editing.subtaskId === sub.id
+                              if (isEditing) {
+                                const isAdd = editing.subtaskId === 'new'
+                                const field = (label, key, placeholder, multiline) =>
+                                  h(
+                                    'label',
+                                    { className: 'twp-edit-field' },
+                                    h('span', { className: 'twp-edit-label' }, label),
+                                    multiline
+                                      ? h('textarea', {
+                                          className: 'twp-edit-input twp-edit-textarea',
+                                          value: draft[key],
+                                          rows: 2,
+                                          placeholder,
+                                          disabled: saving,
+                                          onChange: (event) =>
+                                            setDraft((current) => ({
+                                              ...current,
+                                              [key]: event.target.value,
+                                            })),
+                                        })
+                                      : h('input', {
+                                          className: 'twp-edit-input',
+                                          type: 'text',
+                                          value: draft[key],
+                                          placeholder,
+                                          disabled: saving,
+                                          onChange: (event) =>
+                                            setDraft((current) => ({
+                                              ...current,
+                                              [key]: event.target.value,
+                                            })),
+                                        }),
+                                  )
+                                return h(
+                                  'div',
+                                  {
+                                    key: sub.id,
+                                    className: 'twp-inline-sub twp-edit-row',
+                                  },
+                                  h(
+                                    'div',
+                                    { className: 'twp-edit-form' },
+                                    field(t('editTitle'), 'title', t('editTitle'), false),
+                                    field(t('editDoneWhen'), 'doneWhen', t('editDoneWhen'), true),
+                                    isAdd
+                                      ? null
+                                      : field(t('editEvidence'), 'evidence', t('editEvidence'), true),
+                                    editError
+                                      ? h('div', { className: 'twp-edit-error' }, editError)
+                                      : null,
+                                    h(
+                                      'div',
+                                      { className: 'twp-edit-actions' },
+                                      h(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: 'twp-btn twp-dock-btn',
+                                          disabled: saving,
+                                          onClick: () =>
+                                            void (isAdd ? saveAdd(task) : saveEdit(task, sub)),
+                                        },
+                                        saving ? t('loading') : t('saveEdit'),
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: 'twp-btn twp-dock-btn',
+                                          disabled: saving,
+                                          onClick: cancelEdit,
+                                        },
+                                        t('cancelEdit'),
+                                      ),
+                                    ),
+                                  ),
+                                )
+                              }
+                              return withInsert(subIndex, h(
                                 'div',
                                 {
                                   key: sub.id,
@@ -1100,8 +1756,136 @@ window.__ModuleLoader__.load({
                                   { className: 'twp-inline-sub-status' },
                                   statusLabel(t, subStatus),
                                 ),
-                              )
+                                h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'twp-inline-sub-ins',
+                                    title: t('insertAbove'),
+                                    'aria-label': t('insertAbove'),
+                                    onClick: (event) => {
+                                      if (event && typeof event.stopPropagation === 'function') {
+                                        event.stopPropagation()
+                                      }
+                                      beginInsert(task, 'before', sub.id)
+                                    },
+                                  },
+                                  '＋↑',
+                                ),
+                                h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'twp-inline-sub-ins',
+                                    title: t('insertBelow'),
+                                    'aria-label': t('insertBelow'),
+                                    onClick: (event) => {
+                                      if (event && typeof event.stopPropagation === 'function') {
+                                        event.stopPropagation()
+                                      }
+                                      beginInsert(task, 'after', sub.id)
+                                    },
+                                  },
+                                  '＋↓',
+                                ),
+                                h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'twp-inline-sub-edit',
+                                    title: t('editSubtask'),
+                                    'aria-label': t('editSubtask'),
+                                    onClick: (event) => {
+                                      if (event && typeof event.stopPropagation === 'function') {
+                                        event.stopPropagation()
+                                      }
+                                      beginEdit(task, sub)
+                                    },
+                                  },
+                                  t('editSubtask'),
+                                ),
+                              ))
                             }),
+                            addingHere && insertIndex === subtasks.length
+                              ? h(
+                                  'div',
+                                  { className: 'twp-inline-sub twp-edit-row twp-edit-row-new' },
+                                  h(
+                                    'div',
+                                    { className: 'twp-edit-form' },
+                                    h(
+                                      'label',
+                                      { className: 'twp-edit-field' },
+                                      h('span', { className: 'twp-edit-label' }, t('newSubtaskTitle')),
+                                      h('input', {
+                                        className: 'twp-edit-input',
+                                        type: 'text',
+                                        value: draft.title,
+                                        placeholder: t('newSubtaskTitle'),
+                                        disabled: saving,
+                                        autoFocus: true,
+                                        onChange: (event) =>
+                                          setDraft((current) => ({
+                                            ...current,
+                                            title: event.target.value,
+                                          })),
+                                      }),
+                                    ),
+                                    h(
+                                      'label',
+                                      { className: 'twp-edit-field' },
+                                      h('span', { className: 'twp-edit-label' }, t('newSubtaskDoneWhen')),
+                                      h('textarea', {
+                                        className: 'twp-edit-input twp-edit-textarea',
+                                        value: draft.doneWhen,
+                                        rows: 2,
+                                        placeholder: t('newSubtaskDoneWhen'),
+                                        disabled: saving,
+                                        onChange: (event) =>
+                                          setDraft((current) => ({
+                                            ...current,
+                                            doneWhen: event.target.value,
+                                          })),
+                                      }),
+                                    ),
+                                    editError
+                                      ? h('div', { className: 'twp-edit-error' }, editError)
+                                      : null,
+                                    h(
+                                      'div',
+                                      { className: 'twp-edit-actions' },
+                                      h(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: 'twp-btn twp-dock-btn',
+                                          disabled: saving,
+                                          onClick: () => void saveAdd(task),
+                                        },
+                                        saving ? t('loading') : t('addSubtaskSave'),
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: 'twp-btn twp-dock-btn',
+                                          disabled: saving,
+                                          onClick: cancelEdit,
+                                        },
+                                        t('cancelEdit'),
+                                      ),
+                                    ),
+                                  ),
+                                )
+                              : h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'twp-inline-add',
+                                    onClick: () => beginAdd(task),
+                                  },
+                                  '+ ' + t('addSubtask'),
+                                ),
                           )
                         : null,
                     )

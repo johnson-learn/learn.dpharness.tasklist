@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Task popup",
-    "description": "A per-turn task list above the composer with the active subtask, doneWhen, evidence, and status; a self-state notice follows each tool result, completion requires evidence, and the list remains for review until the next request."
+    "description": "A task list above the composer with the active subtask, doneWhen, evidence, and status; the self-state notice is injected on demand (state change, overdue self-check, or every few calls); completion requires evidence; pending confirmation and review tasks survive turns while the rest are reclaimed at the next turn."
   }
 }
