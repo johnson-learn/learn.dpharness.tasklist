@@ -26,6 +26,8 @@ window.__ModuleLoader__.load({
       scheduledTask: '自动',
       runCount: '第 {count} 次',
       userConfirmed: '用户确认',
+      taskNumber: '任务编号',
+      subtaskNumber: '子任务编号',
       noticeFrequency: '自状态频率',
       noticeFreqOff: '关闭',
       noticeFreqLow: '低频',
@@ -132,6 +134,8 @@ window.__ModuleLoader__.load({
       scheduledTask: 'Auto',
       runCount: 'Run {count}',
       userConfirmed: 'User confirmed',
+      taskNumber: 'Task number',
+      subtaskNumber: 'Subtask number',
       noticeFrequency: 'Self-state rate',
       noticeFreqOff: 'Off',
       noticeFreqLow: 'Low',
@@ -431,6 +435,16 @@ window.__ModuleLoader__.load({
   font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary);
 }
 .twp-inline-row-awaiting { background: transparent; }
+/* Task and subtask numbers are derived from row position, so they must not
+   steal width from the title: they are fixed-size and never wrap. */
+.twp-inline-num {
+  flex: none; font-variant-numeric: tabular-nums; white-space: nowrap;
+  color: var(--dsw-alias-label-tertiary);
+}
+.twp-inline-sub-num {
+  margin-right: 5px; font-variant-numeric: tabular-nums; white-space: nowrap;
+  color: var(--dsw-alias-label-tertiary);
+}
 .twp-inline-expand {
   display: grid; flex: none; place-items: center; width: 16px; height: 16px;
   padding: 0; border: none; background: transparent; color: var(--dsw-alias-label-tertiary);
@@ -1085,6 +1099,45 @@ window.__ModuleLoader__.load({
     // index, so the visible neighbour has to be the array neighbour.
     function sortTasks(tasks) {
       return tasks.slice()
+    }
+
+    // Task numbers and subtask numbers are DERIVED from position, never stored.
+    // That is the whole point: inserting above, appending, or deleting a row
+    // renumbers everything downstream for free, with no migration and no way for
+    // the stored numbers to drift out of sync with what is on screen.
+    const CN_DIGITS = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九']
+    function chineseOrdinal(value) {
+      const n = Math.floor(Number(value))
+      if (!Number.isFinite(n) || n <= 0) return ''
+      if (n < 10) return CN_DIGITS[n]
+      if (n < 20) return '十' + (n % 10 === 0 ? '' : CN_DIGITS[n % 10])
+      if (n < 100) {
+        const tens = Math.floor(n / 10)
+        const ones = n % 10
+        return CN_DIGITS[tens] + '十' + (ones === 0 ? '' : CN_DIGITS[ones])
+      }
+      if (n < 1000) {
+        const hundreds = Math.floor(n / 100)
+        const rest = n % 100
+        const head = CN_DIGITS[hundreds] + '百'
+        if (rest === 0) return head
+        // 一百零五, not 一百五. Values from 10 up read naturally on their own.
+        if (rest < 10) return head + '零' + CN_DIGITS[rest]
+        // 110 is 一百一十, not 一百十: only a bare teen drops its leading 一.
+        if (rest < 20) return head + '一' + chineseOrdinal(rest)
+        return head + chineseOrdinal(rest)
+      }
+      // Far past any realistic plan size; arabic is honest rather than wrong.
+      return String(n)
+    }
+
+    function taskNumberText(index) {
+      const label = chineseOrdinal(index + 1)
+      return label === '' ? '' : label + '、'
+    }
+
+    function subtaskNumberText(taskIndex, subIndex) {
+      return String(taskIndex + 1) + '.' + String(subIndex + 1)
     }
 
     function Icon({ size = 16 }) {
@@ -2261,7 +2314,7 @@ window.__ModuleLoader__.load({
                     'data-twp-list-height': Math.round(listHeight),
                     'data-twp-list-sized': sized === true ? '1' : '0',
                   },
-                  sorted.map((task) => {
+                  sorted.map((task, taskIndex) => {
                     const subtasks = Array.isArray(task.subtasks) ? task.subtasks : []
                     const total = subtasks.length
                     const done = subtasks.filter(
@@ -2396,6 +2449,15 @@ window.__ModuleLoader__.load({
                           className: 'twp-inline-row' + (isAwaiting ? ' twp-inline-row-awaiting' : ''),
                         },
                         h('span', { className: 'twp-inline-dot' + dotClass }),
+                        h(
+                          'span',
+                          {
+                            className: 'twp-inline-num',
+                            'aria-hidden': 'true',
+                            title: t('taskNumber') + '：' + String(taskIndex + 1),
+                          },
+                          taskNumberText(taskIndex),
+                        ),
                         h(
                           'button',
                           {
@@ -2729,6 +2791,14 @@ window.__ModuleLoader__.load({
                                   h(
                                     'span',
                                     { className: 'twp-inline-sub-title', title: sub.title },
+                                    h(
+                                      'span',
+                                      {
+                                        className: 'twp-inline-sub-num',
+                                        'aria-hidden': 'true',
+                                      },
+                                      subtaskNumberText(taskIndex, subIndex),
+                                    ),
                                     sub.title,
                                   ),
                                   sub.doneWhen

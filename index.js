@@ -598,6 +598,10 @@ function loadState() {
   return { state: emptyState(), error, recoveredFrom: '' }
 }
 
+function repairStalledTasks() {
+  return promoteQueuedTasks()
+}
+
 function initializeState(config) {
   dataDir = resolveDataDir(config)
   dataFile = join(dataDir, 'tasks.json')
@@ -640,6 +644,16 @@ function initializeState(config) {
     }
   } else {
     loadError = loaded.error
+  }
+  // Loading is the one moment every stored task passes through, so a plan that
+  // was written into the dead `pending`+subtasks state by an older build heals
+  // on the next Host start instead of needing a manual edit.
+  if (repairStalledTasks() && loadError === '') {
+    try {
+      saveState()
+    } catch (error) {
+      loadError = error instanceof Error ? error.message : String(error)
+    }
   }
 }
 
@@ -786,6 +800,85 @@ function ensureActiveSubtask(task) {
   next.autoFinalized = false
   next.updatedAt = nowMs()
   return next
+}
+
+// A task that still has unstarted work may legitimately sit at `pending`: it is
+// QUEUED behind another task that holds this session's current step. What must
+// never happen is a queue with no holder - the running task finishes, nothing
+// promotes the next one, and the plan is stranded. That strand is not cosmetic:
+// `activeTaskForSession` only reports tasks with a running step or a review, so a
+// stranded plan is invisible to the plugin, the self-state notice stops, and the
+// agent stops working on a task the user still sees as "待开始".
+//
+// So promotion is per SESSION, not per task: exactly one task in a session holds
+// the current step, and the queued ones wait in the order the user sees them.
+function hasRunningStepInSession(sessionId, exceptTaskId) {
+  return state.tasks.some(
+    (task) =>
+      task.sessionId === sessionId &&
+      task.id !== exceptTaskId &&
+      task.status !== 'cancelled' &&
+      task.status !== 'completed' &&
+      activeSubtask(task) !== undefined,
+  )
+}
+
+function promoteQueuedTask(task, { ignoreOtherRunning = false } = {}) {
+  if (task === null || task === undefined) return false
+  if (task.kind === 'scheduled') return false
+  if (task.status !== 'pending') return false
+  if (!Array.isArray(task.subtasks) || task.subtasks.length === 0) return false
+  if (activeSubtask(task) !== undefined) return false
+  if (!task.subtasks.some((sub) => sub.status === 'pending')) return false
+  if (!ignoreOtherRunning && hasRunningStepInSession(task.sessionId, task.id)) return false
+  task.status = 'in_progress'
+  const started = ensureActiveSubtask(task)
+  if (started === null) {
+    task.status = 'pending'
+    return false
+  }
+  task.updatedAt = nowMs()
+  return true
+}
+
+// Called at every turn boundary and before every read, so a queue whose holder
+// went away is resumed on the very next chance rather than never.
+function promoteQueuedTasks() {
+  let changed = false
+  const sessions = new Set()
+  for (const task of state.tasks) {
+    if (task.sessionId !== null && task.sessionId !== undefined) sessions.add(task.sessionId)
+  }
+  for (const sessionId of sessions) {
+    if (hasRunningStepInSession(sessionId, '')) continue
+    const queued = state.tasks
+      .filter(
+        (task) =>
+          task.sessionId === sessionId &&
+          promoteQueuedCandidate(task),
+      )
+      .sort(
+        (a, b) =>
+          (a.createdAt || a.updatedAt || 0) - (b.createdAt || b.updatedAt || 0) ||
+          (a.updatedAt || 0) - (b.updatedAt || 0),
+      )
+    const next = queued[0]
+    if (next !== undefined && promoteQueuedTask(next, { ignoreOtherRunning: true })) {
+      changed = true
+    }
+  }
+  return changed
+}
+
+function promoteQueuedCandidate(task) {
+  return (
+    task.kind !== 'scheduled' &&
+    task.status === 'pending' &&
+    Array.isArray(task.subtasks) &&
+    task.subtasks.length > 0 &&
+    activeSubtask(task) === undefined &&
+    task.subtasks.some((sub) => sub.status === 'pending')
+  )
 }
 
 function activeSubtask(task) {
@@ -1030,6 +1123,10 @@ function reconcileTurnEnd(sessionId, reasonKind) {
     task.updatedAt = nowMs()
     changed = true
   }
+  // The task that held this session's current step may have just finished, so
+  // whoever was queued behind it inherits the step now. Doing this here is what
+  // turns "queued" into "pending until its turn" instead of "pending forever".
+  if (promoteQueuedTasks()) changed = true
   if (changed) saveState()
   return changed
 }
@@ -1315,6 +1412,17 @@ function ensureScheduledTasks(sessionId, text, ctx, sourceKind) {
 
 function snapshot(sessionId = '', options = {}) {
   const includeHistory = options.includeHistory !== false
+  // Self-heal before reading: a stalled plan must not be reported as `pending`
+  // to either the UI or the agent, or the agent reads "not started" and works
+  // against a task the popup claims is idle. Repairing here keeps the tool, the
+  // HTTP state and the row label consistent without a mutation of their own.
+  if (repairStalledTasks()) {
+    try {
+      saveState()
+    } catch (error) {
+      console.error('[task-window-popup] stalled-task repair could not be saved:', error)
+    }
+  }
   // An absent session id must never expose every session's task titles to an
   // HTTP caller; the tool channel always supplies exec.agent.id.
   const tasks = sessionId === ''
@@ -1484,6 +1592,10 @@ function applyAction(action, raw) {
           title,
           notes: typeof payload.notes === 'string' ? payload.notes : '',
           priority: PRIORITIES.includes(payload.priority) ? payload.priority : 'medium',
+          // An explicit `pending` is honoured: it is how a caller queues a plan
+          // behind work that already holds this session's current step.
+          // `promoteQueuedTasks` is what guarantees the queue never loses its
+          // holder, so nothing can be stranded here.
           status: STATUSES.includes(payload.status)
             ? payload.status
             : subtasks.length > 0
@@ -2419,6 +2531,34 @@ const TASK_PROMPT = [
   'Use `task_window` for task tracking even if `todo_write` is also available. Do not answer a confirmation yourself.',
 ].join('\n')
 
+// The popup numbers its rows from position (一、二、三… and 1.1, 1.2 …), so the
+// text the agent reads must use the same numbers or the two disagree about which
+// row "2.1" is. Derived here from the same position, never stored.
+const CN_DIGITS = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九']
+function chineseOrdinal(value) {
+  const n = Math.floor(Number(value))
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n < 10) return CN_DIGITS[n]
+  if (n < 20) return '十' + (n % 10 === 0 ? '' : CN_DIGITS[n % 10])
+  if (n < 100) {
+    const tens = Math.floor(n / 10)
+    const ones = n % 10
+    return CN_DIGITS[tens] + '十' + (ones === 0 ? '' : CN_DIGITS[ones])
+  }
+  if (n < 1000) {
+    const hundreds = Math.floor(n / 100)
+    const rest = n % 100
+    const head = CN_DIGITS[hundreds] + '百'
+    if (rest === 0) return head
+    if (rest < 10) return head + '零' + CN_DIGITS[rest]
+    // 110 is 一百一十, not 一百十: only the bare teens (10-19) drop the leading
+    // 一, and inside a hundreds number the 一 must be written out.
+    if (rest < 20) return head + '一' + chineseOrdinal(rest)
+    return head + chineseOrdinal(rest)
+  }
+  return String(n)
+}
+
 function renderToolValue(_args, value) {
   const result = value !== null && typeof value === 'object' ? value : {}
   const tasks = Array.isArray(result.tasks) ? result.tasks : []
@@ -2434,22 +2574,23 @@ function renderToolValue(_args, value) {
   }
   if (tasks.length > 0) {
     lines.push('', `Tasks (${tasks.length}; awaiting confirmation: ${awaiting.size}):`)
-    for (const task of tasks.slice(0, 25)) {
+    tasks.slice(0, 25).forEach((task, taskIndex) => {
       const subtasks = Array.isArray(task.subtasks) ? task.subtasks : []
       const done = subtasks.filter((sub) => sub.status === 'completed').length
       const progress = subtasks.length > 0 ? ` (${done}/${subtasks.length})` : ''
       const mark = task.reviewRequired === true ? 'needs_review' : awaiting.has(task.id) ? 'awaiting' : task.status
+      const number = chineseOrdinal(taskIndex + 1)
       lines.push(
-        `- [${mark}] ${task.title}${progress} id=${task.id}` +
+        `- [${mark}] ${number === '' ? '' : number + '、'}${task.title}${progress} id=${task.id}` +
           (task.reviewRequired === true ? ' reviewRequired' : ''),
       )
-      for (const sub of subtasks.slice(0, 20)) {
+      subtasks.slice(0, 20).forEach((sub, subIndex) => {
         const subStatus = sub.status || (sub.done === true ? 'completed' : 'pending')
         lines.push(
-          `  - [${subStatus}] ${sub.title} id=${sub.id}` +
+          `  - ${taskIndex + 1}.${subIndex + 1} [${subStatus}] ${sub.title} id=${sub.id}` +
             (sub.autoFinalized === true ? ' autoFinalized' : ''),
         )
-      }
+      })
       if (task.confirmation !== null && task.confirmation !== undefined) {
         lines.push(
           `  - user confirmation: ${task.confirmation.label || task.confirmation.optionId}` +
@@ -2457,7 +2598,7 @@ function renderToolValue(_args, value) {
         )
       }
       if (subtasks.length > 20) lines.push(`  - ...and ${subtasks.length - 20} more subtasks`)
-    }
+    })
     if (tasks.length > 25) lines.push(`- ...and ${tasks.length - 25} more`)
   }
   return [{ type: 'text', text: lines.join('\n') }]
@@ -2545,6 +2686,9 @@ export function apply(ctx, config = {}) {
         }
         // Reclaimed tasks must not leave notice-throttle entries behind.
         for (const id of dropped) lastNotice.delete(id)
+        // A new turn is the reset point for the whole session, so a queue whose
+        // holder is gone resumes here even if nothing else changed this turn.
+        if (promoteQueuedTasks()) keepChanged = true
         if (state.tasks.length !== before || keepChanged) {
           try {
             saveState()
