@@ -37,6 +37,19 @@ window.__ModuleLoader__.load({
       noticeEveryInvalid: '请输入 1–50 的整数',
       noticeEverySaveFailed: '保存失败，已恢复为当前生效值',
       editSubtask: '编辑',
+      deleteSubtask: '删除',
+      confirmDelete: '确认删除',
+      cancelDelete: '保留',
+      deleteFailed: '删除失败。',
+      responseUnreadable: '服务端已响应，但内容无法解析；操作可能已生效。',
+      addMaybeSaved: '上次新增可能已保存，正在核对…',
+      addConfirmedSaved: '上次新增已保存。',
+      addNotSaved: '上次新增未生效，可以重新提交。',
+      deleteMaybeApplied: '上次删除可能已生效，正在核对…',
+      retrySafe: '可以重试。',
+      checkBeforeRetry: '请先确认列表，再决定是否重新提交。',
+      deleteRunningHint: '这是当前进行中的子任务，删除后会自动开始下一项。',
+      moreActions: '更多操作',
       saveEdit: '保存',
       cancelEdit: '取消',
       editTitle: '子任务标题',
@@ -109,6 +122,19 @@ window.__ModuleLoader__.load({
       noticeEveryInvalid: 'Enter an integer from 1 to 50',
       noticeEverySaveFailed: 'Save failed; restored the current value',
       editSubtask: 'Edit',
+      deleteSubtask: 'Delete',
+      confirmDelete: 'Delete it',
+      cancelDelete: 'Keep',
+      deleteFailed: 'Could not delete.',
+      responseUnreadable: 'The host answered, but the body could not be read; the change may have applied.',
+      addMaybeSaved: 'The previous add may have been saved; checking…',
+      addConfirmedSaved: 'The previous add was saved.',
+      addNotSaved: 'The previous add did not apply; it is safe to submit again.',
+      deleteMaybeApplied: 'The previous delete may have applied; checking…',
+      retrySafe: 'It is safe to retry.',
+      checkBeforeRetry: 'Check the list before submitting again.',
+      deleteRunningHint: 'This is the running subtask; the next one starts automatically.',
+      moreActions: 'More actions',
       saveEdit: 'Save',
       cancelEdit: 'Cancel',
       editTitle: 'Subtask title',
@@ -400,26 +426,43 @@ window.__ModuleLoader__.load({
   flex: none; font-size: 10px; line-height: 14px;
   color: var(--dsw-alias-state-warn-primary);
 }
-.twp-inline-sub-edit {
-  flex: none; font-size: 10px; line-height: 14px; padding: 0 5px; cursor: pointer;
-  border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1);
+.twp-inline-sub-more {
+  flex: none; width: 18px; height: 16px; padding: 0; cursor: pointer;
+  font-size: 12px; line-height: 14px; text-align: center;
+  border-radius: 6px; border: 1px solid transparent;
   background: transparent; color: var(--dsw-alias-label-tertiary);
-  opacity: 0; transition: opacity 120ms ease;
+  /* Dim rather than hidden: touch screens never hover, and the row would otherwise
+     have no reachable action entry. */
+  opacity: 0.5; transition: opacity 120ms ease;
 }
-.twp-inline-sub-ins {
-  flex: none; font-size: 10px; line-height: 14px; padding: 0 4px; cursor: pointer;
-  border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1);
+.twp-inline-sub:hover .twp-inline-sub-more,
+.twp-inline-sub-more:focus-visible,
+.twp-inline-sub-more-open { opacity: 1; }
+.twp-inline-sub-more:hover,
+.twp-inline-sub-more-open {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-border-l1);
+}
+/* The open state adds icon buttons inline, so the row text keeps the remaining
+   width and shrinks by itself; nothing is pushed onto a second line. */
+.twp-inline-sub-actions { display: flex; flex: none; align-items: center; gap: 2px; }
+.twp-inline-sub-act {
+  flex: none; width: 18px; height: 16px; padding: 0; cursor: pointer;
+  font-size: 11px; line-height: 14px; text-align: center;
+  border-radius: 6px; border: 1px solid transparent;
   background: transparent; color: var(--dsw-alias-label-tertiary);
-  opacity: 0; transition: opacity 120ms ease;
 }
-.twp-inline-sub:hover .twp-inline-sub-edit,
-.twp-inline-sub:hover .twp-inline-sub-ins,
-.twp-inline-sub-edit:focus-visible,
-.twp-inline-sub-ins:focus-visible { opacity: 1; }
-.twp-inline-sub-edit:hover { color: var(--dsw-alias-label-primary); }
-.twp-inline-sub-ins:hover {
-  color: var(--dsw-alias-brand-primary);
-  border-color: var(--dsw-alias-brand-primary);
+.twp-inline-sub-act:hover,
+.twp-inline-sub-act:focus-visible {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-border-l1);
+}
+.twp-inline-sub-act:disabled { cursor: default; opacity: 0.4; }
+.twp-inline-sub-del:hover,
+.twp-inline-sub-del:focus-visible,
+.twp-inline-sub-del-armed {
+  color: var(--dsw-alias-state-error-primary);
+  border-color: var(--dsw-alias-state-error-primary);
 }
 .twp-edit-row { align-items: stretch; }
 .twp-edit-form { display: flex; flex: 1 1 auto; flex-direction: column; gap: 4px; min-width: 0; }
@@ -713,6 +756,15 @@ window.__ModuleLoader__.load({
               }),
             })
             const body = await response.json().catch(() => null)
+            if (body === null) {
+              // The host answered, but the body could not be read: the write may
+              // well have been applied, so this is not a plain failure.
+              return {
+                ok: false,
+                ambiguous: true,
+                message: t('responseUnreadable'),
+              }
+            }
             if (body !== null && body.ok === true) {
               if (generation === store.generation) store.apply(body)
               return body
@@ -722,8 +774,12 @@ window.__ModuleLoader__.load({
               message: (body && body.message) || `HTTP ${response.status}`,
             }
           } catch (error) {
+            // A thrown fetch means the request never produced a readable answer:
+            // a timeout, a reset, or a dropped connection. The host may still have
+            // committed it, so callers must not retry blindly.
             return {
               ok: false,
+              ambiguous: true,
               message: error instanceof Error ? error.message : String(error),
             }
           }
@@ -1102,6 +1158,13 @@ window.__ModuleLoader__.load({
         lastAddSent.current = null
       }
       const [editError, setEditError] = React.useState('')
+      // Deleting a subtask is destructive, so it takes a second click on the same
+      // row. The value is the subtask id awaiting confirmation, or null.
+      const [pendingDelete, setPendingDelete] = React.useState(null)
+      const [deleteError, setDeleteError] = React.useState('')
+      // One row-level action menu at a time; replaces the four inline buttons so the
+      // subtask title keeps the horizontal space.
+      const [menuFor, setMenuFor] = React.useState(null)
       const beginEdit = (task, sub) => {
         setEditing({ taskId: task.id, subtaskId: sub.id })
         setDraft({
@@ -1145,6 +1208,55 @@ window.__ModuleLoader__.load({
         setEditing(null)
         setEditError('')
         resetAddRequest()
+      }
+      // A second click on the armed button removes the subtask. The host keeps the
+      // plan consistent: removing the running item starts the next one.
+      const removeSubtask = async (task, sub) => {
+        if (savingRef.current) return
+        savingRef.current = true
+        setSaving(true)
+        setDeleteError('')
+        let body = null
+        try {
+          body = await store.action('remove_subtask', { taskId: task.id, subtaskId: sub.id })
+        } finally {
+          savingRef.current = false
+          setSaving(false)
+        }
+        if (body === null || body.ok !== true) {
+          // A timeout can still have removed the row. Re-read before reporting a
+          // failure, so the user is not told to retry a delete that already ran.
+          if (body !== null && body.ambiguous === true) {
+            setDeleteError(t('deleteMaybeApplied'))
+            await store.refresh()
+            const stillThere = store.state.tasks
+              .find((item) => item.id === task.id)?.subtasks
+              ?.some((item) => item.id === sub.id)
+            setPendingDelete(null)
+            if (stillThere !== true) {
+              setDeleteError('')
+              setEditing((current) =>
+                current !== null && current.taskId === task.id && current.subtaskId === sub.id
+                  ? null
+                  : current,
+              )
+              return
+            }
+            setDeleteError(
+              ((body && body.message) || t('deleteFailed')) + ' ' + t('retrySafe'),
+            )
+            return
+          }
+          setDeleteError(((body && body.message) || t('deleteFailed')) + ' ' + t('checkBeforeRetry'))
+          setPendingDelete(null)
+          return
+        }
+        setPendingDelete(null)
+        setEditing((current) =>
+          current !== null && current.taskId === task.id && current.subtaskId === sub.id
+            ? null
+            : current,
+        )
       }
       const saveEdit = async (task, sub) => {
         if (savingRef.current) return
@@ -1230,9 +1342,31 @@ window.__ModuleLoader__.load({
           setSaving(false)
         }
         if (body === null || body.ok !== true) {
-          setEditError((body && body.message) || t('saveFailed'))
-          // The commit may have landed before the response was lost; refresh so the
-          // user can see that the earlier attempt actually succeeded.
+          // An ambiguous failure (timeout, reset, unreadable body) may still have
+          // committed. Re-read the plan and report what actually happened instead
+          // of inviting a blind retry that would look like a second add.
+          const ambiguous = body !== null && body.ambiguous === true
+          if (ambiguous) {
+            setEditError(t('addMaybeSaved'))
+            await store.refresh()
+            const landed = store.state.tasks
+              .find((item) => item.id === task.id)?.subtasks
+              ?.find((item) => item.requestId === requestId)
+            if (landed !== undefined) {
+              // The write never needs repeating: retire the key and close the form.
+              setEditError('')
+              resetAddRequest()
+              cancelEdit()
+              return
+            }
+            setEditError(
+              t('addNotSaved') + ' ' + ((body && body.message) || '') + ' ' + t('retrySafe'),
+              )
+            return
+          }
+          setEditError(
+            ((body && body.message) || t('saveFailed')) + ' ' + t('checkBeforeRetry'),
+          )
           void store.refresh()
           return
         }
@@ -1606,6 +1740,9 @@ window.__ModuleLoader__.load({
                         ? h(
                             'div',
                             { className: 'twp-inline-subs' },
+                            deleteError !== ''
+                              ? h('div', { className: 'twp-edit-error' }, deleteError)
+                              : null,
                             !addingHere && subtasks.length > 0
                               ? h(
                                   'button',
@@ -1701,12 +1838,18 @@ window.__ModuleLoader__.load({
                                   ),
                                 )
                               }
+                              const menuOpen = menuFor === sub.id
+                              const armedHere = pendingDelete === sub.id
                               return withInsert(subIndex, h(
-                                'div',
-                                {
-                                  key: sub.id,
-                                  className: 'twp-inline-sub twp-inline-sub-' + subStatus,
-                                },
+                                React.Fragment,
+                                { key: sub.id },
+                                h(
+                                  'div',
+                                  {
+                                    className:
+                                      'twp-inline-sub twp-inline-sub-' + subStatus +
+                                      (menuOpen ? ' twp-inline-sub-menu-open' : ''),
+                                  },
                                 h(
                                   'span',
                                   { className: 'twp-inline-sub-mark', 'aria-hidden': 'true' },
@@ -1754,57 +1897,148 @@ window.__ModuleLoader__.load({
                                 h(
                                   'span',
                                   { className: 'twp-inline-sub-status' },
-                                  statusLabel(t, subStatus),
+                                  armedHere ? t('confirmDelete') : statusLabel(t, subStatus),
                                 ),
-                                h(
-                                  'button',
-                                  {
-                                    type: 'button',
-                                    className: 'twp-inline-sub-ins',
-                                    title: t('insertAbove'),
-                                    'aria-label': t('insertAbove'),
-                                    onClick: (event) => {
-                                      if (event && typeof event.stopPropagation === 'function') {
-                                        event.stopPropagation()
-                                      }
-                                      beginInsert(task, 'before', sub.id)
-                                    },
-                                  },
-                                  '＋↑',
-                                ),
-                                h(
-                                  'button',
-                                  {
-                                    type: 'button',
-                                    className: 'twp-inline-sub-ins',
-                                    title: t('insertBelow'),
-                                    'aria-label': t('insertBelow'),
-                                    onClick: (event) => {
-                                      if (event && typeof event.stopPropagation === 'function') {
-                                        event.stopPropagation()
-                                      }
-                                      beginInsert(task, 'after', sub.id)
-                                    },
-                                  },
-                                  '＋↓',
-                                ),
-                                h(
-                                  'button',
-                                  {
-                                    type: 'button',
-                                    className: 'twp-inline-sub-edit',
-                                    title: t('editSubtask'),
-                                    'aria-label': t('editSubtask'),
-                                    onClick: (event) => {
-                                      if (event && typeof event.stopPropagation === 'function') {
-                                        event.stopPropagation()
-                                      }
-                                      beginEdit(task, sub)
-                                    },
-                                  },
-                                  t('editSubtask'),
-                                ),
-                              ))
+                                // Closed: one "⋯" at the row end. Open: the original icon
+                                // buttons appear inline and the same "⋯" moves after them,
+                                // so the title shrinks by itself instead of wrapping.
+                                menuOpen
+                                  ? null
+                                  : h(
+                                      'button',
+                                      {
+                                        type: 'button',
+                                        className: 'twp-inline-sub-more',
+                                        title: t('moreActions'),
+                                        'aria-label': t('moreActions'),
+                                        'aria-expanded': false,
+                                        'aria-haspopup': 'menu',
+                                        disabled: saving,
+                                        onClick: (event) => {
+                                          if (event && typeof event.stopPropagation === 'function') {
+                                            event.stopPropagation()
+                                          }
+                                          setMenuFor(sub.id)
+                                          setPendingDelete(null)
+                                          setDeleteError('')
+                                        },
+                                      },
+                                      '⋯',
+                                    ),
+                              ),
+                                // Icon actions, shown inline only while this row is open.
+                                menuOpen
+                                  ? h(
+                                      'span',
+                                      { className: 'twp-inline-sub-actions' },
+                                      h(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: 'twp-inline-sub-act twp-inline-sub-ins',
+                                          title: t('insertAbove'),
+                                          'aria-label': t('insertAbove'),
+                                          disabled: saving,
+                                          onClick: (event) => {
+                                            if (event && typeof event.stopPropagation === 'function') {
+                                              event.stopPropagation()
+                                            }
+                                            setMenuFor(null)
+                                            beginInsert(task, 'before', sub.id)
+                                          },
+                                        },
+                                        '↑',
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: 'twp-inline-sub-act twp-inline-sub-ins',
+                                          title: t('insertBelow'),
+                                          'aria-label': t('insertBelow'),
+                                          disabled: saving,
+                                          onClick: (event) => {
+                                            if (event && typeof event.stopPropagation === 'function') {
+                                              event.stopPropagation()
+                                            }
+                                            setMenuFor(null)
+                                            beginInsert(task, 'after', sub.id)
+                                          },
+                                        },
+                                        '↓',
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: 'twp-inline-sub-act twp-inline-sub-edit',
+                                          title: t('editSubtask'),
+                                          'aria-label': t('editSubtask'),
+                                          disabled: saving,
+                                          onClick: (event) => {
+                                            if (event && typeof event.stopPropagation === 'function') {
+                                              event.stopPropagation()
+                                            }
+                                            setMenuFor(null)
+                                            beginEdit(task, sub)
+                                          },
+                                        },
+                                        '✎',
+                                      ),
+                                      h(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className:
+                                            'twp-inline-sub-act twp-inline-sub-del' +
+                                            (armedHere ? ' twp-inline-sub-del-armed' : ''),
+                                          title: armedHere
+                                            ? t('confirmDelete')
+                                            : subStatus === 'in_progress'
+                                              ? t('deleteRunningHint')
+                                              : t('deleteSubtask'),
+                                          'aria-label':
+                                            armedHere ? t('confirmDelete') : t('deleteSubtask'),
+                                          disabled: saving,
+                                          onClick: (event) => {
+                                            if (event && typeof event.stopPropagation === 'function') {
+                                              event.stopPropagation()
+                                            }
+                                            if (armedHere) {
+                                              setMenuFor(null)
+                                              void removeSubtask(task, sub)
+                                              return
+                                            }
+                                            setDeleteError('')
+                                            setPendingDelete(sub.id)
+                                          },
+                                        },
+                                        '🗑',
+                                      ),
+                                      // Close target stays last, mirroring where "⋯" sits.
+                                      h(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className:
+                                            'twp-inline-sub-act twp-inline-sub-more twp-inline-sub-more-open',
+                                          title: t('moreActions'),
+                                          'aria-label': t('moreActions'),
+                                          'aria-expanded': true,
+                                          onClick: (event) => {
+                                            if (event && typeof event.stopPropagation === 'function') {
+                                              event.stopPropagation()
+                                            }
+                                            setMenuFor(null)
+                                            setPendingDelete(null)
+                                            setDeleteError('')
+                                          },
+                                        },
+                                        '⋯',
+                                      ),
+                                    )
+                                  : null,
+                            ))
                             }),
                             addingHere && insertIndex === subtasks.length
                               ? h(

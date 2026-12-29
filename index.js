@@ -39,6 +39,11 @@ const SCHEDULED_NOTES_PREFIX = '[scheduled-run'
 const SCHEDULED_MESSAGE_FRAMING = 'This is a scheduled message from the user'
 const SCHEDULED_MIN_SUBTASKS = 3
 const MAX_SUBTASKS = 100
+// Replay tombstones kept per task. A request id must keep working after the
+// subtask it created is deleted, otherwise a retried request resurrects a plan
+// item the user deliberately removed. The ledger is bounded: only the most
+// recent keys are retained, and an evicted key simply stops being idempotent.
+const MAX_REQUEST_LOG = 50
 // A notice every tool result costs tokens on every call; pay only when the
 // state actually changed or the self-check went overdue.
 const SELF_STATE_RECHECK_CALLS = 3
@@ -401,6 +406,30 @@ function normalizeTask(raw) {
   const kind = raw.kind === 'scheduled' || scheduleId !== '' ? 'scheduled' : 'manual'
   const reviewRequired = raw.reviewRequired === true || subtasks.some((sub) => sub.autoFinalized === true)
   const rawStatus = STATUSES.includes(raw.status) ? raw.status : 'pending'
+  // Older records predate the tombstone ledger; their request ids live only on
+  // the surviving subtasks, so seed the ledger from them for forward replays.
+  const storedLog = normalizeRequestLog(raw.requestLog)
+  const knownIds = new Set(storedLog.map((entry) => entry.requestId))
+  for (const sub of subtasks) {
+    if (typeof sub.requestId !== 'string' || sub.requestId === '' || knownIds.has(sub.requestId)) continue
+    knownIds.add(sub.requestId)
+    storedLog.push({
+      requestId: sub.requestId,
+      title: sub.title,
+      doneWhen: sub.doneWhen,
+      placement:
+        typeof sub.requestPlacement === 'string' && sub.requestPlacement !== ''
+          ? sub.requestPlacement
+          : 'end',
+      // A subtask stored without a placement did not record one; the "end"
+      // above is a display default, not an observation.
+      placementKnown:
+        typeof sub.requestPlacement === 'string' && sub.requestPlacement !== '',
+      subtaskId: sub.id,
+      outcome: 'inserted',
+      at: sub.updatedAt,
+    })
+  }
   return {
     id: typeof raw.id === 'string' && raw.id !== '' ? raw.id : newId('task'),
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId !== '' ? raw.sessionId : null,
@@ -434,6 +463,7 @@ function normalizeTask(raw) {
     callsSinceCheck: Number.isFinite(Number(raw.callsSinceCheck)) && Number(raw.callsSinceCheck) >= 0
       ? Math.floor(Number(raw.callsSinceCheck))
       : 0,
+    requestLog: storedLog.slice(-MAX_REQUEST_LOG),
     subtasks,
     createdAt,
     updatedAt,
@@ -442,6 +472,61 @@ function normalizeTask(raw) {
 
 function emptyState() {
   return { version: STATE_VERSION, tasks: [], updatedAt: nowMs(), settings: { noticeMode, noticeEvery } }
+}
+
+// A subtask's own requestId disappears with the subtask; the task-level ledger
+// is the durable record that the key was already honoured. Each entry keeps the
+// payload it was accepted with so a later replay can be compared field by field.
+function normalizeRequestLog(raw) {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((entry) => {
+      if (entry === null || typeof entry !== 'object') return null
+      const requestId = typeof entry.requestId === 'string' ? entry.requestId.trim() : ''
+      if (requestId === '') return null
+      return {
+        requestId,
+        title: typeof entry.title === 'string' ? entry.title : '',
+        doneWhen: typeof entry.doneWhen === 'string' ? entry.doneWhen : '',
+        // Older ledgers predate placement tracking. "end" is only a rendering
+        // default there, so the entry is marked legacy and a replay compares
+        // title/doneWhen alone instead of rejecting a request that never
+        // declared a position.
+        placement:
+          typeof entry.placement === 'string' && entry.placement !== '' ? entry.placement : 'end',
+        placementKnown:
+          entry.placementKnown === true ||
+          (typeof entry.placement === 'string' && entry.placement !== ''),
+        subtaskId: typeof entry.subtaskId === 'string' ? entry.subtaskId : '',
+        outcome: entry.outcome === 'removed' ? 'removed' : 'inserted',
+        at: Number.isFinite(Number(entry.at)) ? Number(entry.at) : nowMs(),
+      }
+    })
+    .filter(Boolean)
+    .slice(-MAX_REQUEST_LOG)
+}
+
+function findRequestLogEntry(task, requestId) {
+  if (requestId === '' || !Array.isArray(task.requestLog)) return undefined
+  return task.requestLog.find((entry) => entry.requestId === requestId)
+}
+
+function recordRequestLog(task, entry) {
+  if (!Array.isArray(task.requestLog)) task.requestLog = []
+  const at = task.requestLog.findIndex((item) => item.requestId === entry.requestId)
+  if (at !== -1) task.requestLog.splice(at, 1)
+  task.requestLog.push(entry)
+  if (task.requestLog.length > MAX_REQUEST_LOG) {
+    task.requestLog = task.requestLog.slice(-MAX_REQUEST_LOG)
+  }
+}
+
+function markRequestLogRemoved(task, requestId) {
+  const entry = findRequestLogEntry(task, requestId)
+  if (entry === undefined) return false
+  entry.outcome = 'removed'
+  entry.at = nowMs()
+  return true
 }
 
 function readStateFile(file) {
@@ -1457,46 +1542,79 @@ function applyAction(action, raw) {
         // A double click or a network retry must not append the same subtask twice.
         // The key is scoped to the task so two different tasks may reuse one client id.
         const requestId = typeof payload.requestId === 'string' ? payload.requestId.trim() : ''
-        const replayScope = requestId === '' ? '' : `${target.id}\u0000${requestId}`
-        if (replayScope !== '') {
+        if (requestId !== '') {
+          // The ledger outlives the subtask, so a retry that arrives after the
+          // user deleted the first result is answered from it instead of
+          // inserting the removed item a second time.
+          const logged = findRequestLogEntry(target, requestId)
           const existing = target.subtasks.find((item) => item.requestId === requestId)
-          if (existing !== undefined) {
+          const recorded = logged ?? (existing === undefined
+            ? undefined
+              : {
+                requestId,
+                title: existing.title,
+                doneWhen: typeof existing.doneWhen === 'string' ? existing.doneWhen : '',
+                placement:
+                  typeof existing.requestPlacement === 'string' && existing.requestPlacement !== ''
+                    ? existing.requestPlacement
+                    : 'end',
+                placementKnown:
+                  typeof existing.requestPlacement === 'string' && existing.requestPlacement !== '',
+                subtaskId: existing.id,
+                outcome: 'inserted',
+                at: existing.updatedAt,
+              })
+          if (recorded !== undefined) {
             // A retry must resend the SAME payload. If the key now arrives with a
             // different subtask, the caller reused a stale idempotency key: report a
             // failure instead of pretending the new payload was inserted.
             // Every field is compared symmetrically: an older non-empty doneWhen
             // retried as empty is a change, not a replay (skipping that comparison
             // used to return ok:true while the stored criterion stayed stale).
-            const previousDoneWhen = typeof existing.doneWhen === 'string' ? existing.doneWhen : ''
-            const previousPlacement = typeof existing.requestPlacement === 'string'
-              ? existing.requestPlacement
-              : 'end'
+            const previousDoneWhen = recorded.doneWhen
+            const previousPlacement = recorded.placement
+            // A record written before placement tracking only proves the text it
+            // accepted; treat the stored "end" as unknown and skip the position
+            // comparison so a legitimate retry is not rejected.
+            const placementComparable = recorded.placementKnown !== false
             const changed =
-              existing.title !== title ||
+              recorded.title !== title ||
               previousDoneWhen !== doneWhen ||
-              previousPlacement !== placementKey
+              (placementComparable && previousPlacement !== placementKey)
             if (changed) {
               const differences = []
-              if (existing.title !== title) differences.push(`title "${existing.title}"`)
+              if (recorded.title !== title) differences.push(`title "${recorded.title}"`)
               if (previousDoneWhen !== doneWhen) {
                 differences.push(`doneWhen ${previousDoneWhen === '' ? '(empty)' : `"${previousDoneWhen}"`}`)
               }
-              if (previousPlacement !== placementKey) {
+              if (placementComparable && previousPlacement !== placementKey) {
                 differences.push(`placement (stored ${previousPlacement}, requested ${placementKey})`)
               }
               return fail(
-                `The request id ${requestId} was already used for subtask "${existing.title}" ` +
-                  `(${existing.id}) with a different ${differences.join(', ')}; ` +
+                `The request id ${requestId} was already used for subtask "${recorded.title}" ` +
+                  `(${recorded.subtaskId}) with a different ${differences.join(', ')}; ` +
                   `the new subtask "${title}" was NOT inserted. ` +
                   'Retry with a fresh requestId.',
                 sessionId,
               )
             }
+            if (recorded.outcome === 'removed' || existing === undefined) {
+              return {
+                ...snap(),
+                message:
+                  `Subtask "${recorded.title}" was already created by request ${requestId} ` +
+                  'and has since been removed; the repeated request did not recreate it. ' +
+                  'Send a fresh requestId with a different payload to add it again.',
+              }
+            }
             return {
               ...snap(),
               message:
                 `Subtask "${existing.title}" (${existing.id}) already exists; ` +
-                `the repeated request ${requestId} was not inserted again.`,
+                `the repeated request ${requestId} was not inserted again.` +
+                (placementComparable
+                  ? ''
+                  : ' This record predates placement tracking, so its position was not compared.'),
             }
           }
         }
@@ -1532,6 +1650,20 @@ function applyAction(action, raw) {
         if (requestId !== '') created.requestId = requestId
         if (requestId !== '') created.requestPlacement = placementKey
         target.subtasks.splice(insertAt, 0, created)
+        if (requestId !== '') {
+          recordRequestLog(target, {
+            requestId,
+            title,
+            doneWhen,
+            placement: placementKey,
+            // A fresh record always observed the position it was applied at, so
+            // later replays must compare placement strictly.
+            placementKnown: true,
+            subtaskId: created.id,
+            outcome: 'inserted',
+            at: now,
+          })
+        }
         consumeUserInstruction(target)
         target.confirmation = null
         if (
@@ -1625,6 +1757,26 @@ function applyAction(action, raw) {
         const index = target.subtasks.findIndex((sub) => sub.id === subId)
         if (index === -1) throw new Error(`Unknown subtask id: ${subId}`)
         const [removed] = target.subtasks.splice(index, 1)
+        // Keep the key as a tombstone: a retried add with that id must answer from
+        // the ledger instead of recreating the subtask the user just removed.
+        if (typeof removed.requestId === 'string' && removed.requestId !== '') {
+          if (!markRequestLogRemoved(target, removed.requestId)) {
+            recordRequestLog(target, {
+              requestId: removed.requestId,
+              title: removed.title,
+              doneWhen: typeof removed.doneWhen === 'string' ? removed.doneWhen : '',
+              placement:
+                typeof removed.requestPlacement === 'string' && removed.requestPlacement !== ''
+                  ? removed.requestPlacement
+                  : 'end',
+              placementKnown:
+                typeof removed.requestPlacement === 'string' && removed.requestPlacement !== '',
+              subtaskId: removed.id,
+              outcome: 'removed',
+              at: nowMs(),
+            })
+          }
+        }
         target.confirmation = null
         markSelfCheck(target, { planChange: 'subtask removed' })
         refreshReviewRequired(target)
@@ -1890,6 +2042,50 @@ function applyAction(action, raw) {
       case 'set_notice_frequency': {
         const presetId = typeof payload.preset === 'string' ? payload.preset.trim().toLowerCase() : ''
         const explicitPreset = findNoticePreset(presetId)
+        // A settings write must name an intent it actually supports. Without this
+        // gate an empty body or a typo (preset "norml") was accepted and quietly
+        // rewrote the running settings from the request's absent fields.
+        if (presetId !== '' && explicitPreset === undefined) {
+          return fail(
+            `Unknown notice preset "${presetId}". ` +
+              `Valid presets: ${NOTICE_PRESETS.map((item) => item.id).join(', ')}.`,
+            sessionId,
+          )
+        }
+        const rawInterval = payload.normalEvery !== undefined ? payload.normalEvery : payload.noticeEvery
+        const hasIntervalField = rawInterval !== undefined
+        const hasModeField = payload.noticeMode !== undefined
+        if (presetId === '' && explicitPreset === undefined && !hasIntervalField && !hasModeField) {
+          return fail(
+            'set_notice_frequency needs a preset, noticeMode, noticeEvery or normalEvery; ' +
+              'nothing was changed.',
+            sessionId,
+          )
+        }
+        if (hasIntervalField) {
+          const numeric = Number(rawInterval)
+          if (!Number.isFinite(numeric) || numeric < 1 || numeric > 50) {
+            // Reject the whole request: silently keeping the old interval while
+            // reporting success would desync the button label from the timer.
+            return fail(
+              `Invalid interval ${JSON.stringify(rawInterval)}; ` +
+                'normalEvery/noticeEvery must be an integer from 1 to 50. Nothing was changed.',
+              sessionId,
+            )
+          }
+        }
+        if (hasModeField) {
+          const rawMode = typeof payload.noticeMode === 'string'
+            ? payload.noticeMode.trim().toLowerCase()
+            : ''
+          if (rawMode !== 'throttled' && rawMode !== 'off' && rawMode !== 'always') {
+            return fail(
+              `Invalid noticeMode ${JSON.stringify(payload.noticeMode)}; ` +
+                'use "throttled", "off" or "always". Nothing was changed.',
+              sessionId,
+            )
+          }
+        }
 
         // The default ("normal") tier is the one the user may retune. An explicit
         // interval arrives as `normalEvery`, or as `noticeEvery` on the internal

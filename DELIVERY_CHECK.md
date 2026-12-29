@@ -1,11 +1,11 @@
-# 任务弹窗插件交付验收报告 0.3.3
+﻿# 任务弹窗插件交付验收报告 0.3.4
 
 - 插件：`dsh-task-window-popup`
-- 版本：`0.3.3`
+- 版本：`0.3.4`
 - 目标环境：DSH `>=0.2.2-rc.5 <0.5.0`；实测 `0.4.0-rc.1` / Desktop profile
-- 结论：**PASS**。五轮复核提出的问题全部修复，每一条都有可复现的探针证据。
+- 结论：**PASS**。六轮复核提出的问题全部修复，每一条都有可复现的探针证据。
 
-## 1. 本轮修复范围
+## 1. 修复范围
 
 ### 第一轮复核：6 项遗留问题
 
@@ -63,9 +63,17 @@
 | M2-b | 同一键、同一标题与完成标准，仅改插入位置（`position` / 锚点）仍被当成精确重放而 `ok:true` | 位置规范化为 `start` / `end` / `after:<id>` / `before:<id>` 参与指纹比对，并随子任务持久化为 `requestPlacement`；旧数据缺该字段时按 `end` 处理；失败消息逐项列出 title / doneWhen / placement 差异 |
 | B1 | 不带 `preset` 只带 `normalEvery`（或 `/action` 的 `noticeEvery`）时，档位从旧状态推导，请求的间隔可能被静默丢弃；回复里的 `Applied:` 只看"payload 有没有 preset"，于是出现"档位是 low 却提示 custom" | 无显式档位且带合法间隔时，一律视为切到 `normal` 并采用请求值；`Applied:` 与 `(custom)` 标记改为读**落盘后**的档位与实际间隔 |
 
+### 第六轮复核：R1 / R2 / R3 / R4
+
+| 编号 | 问题 | 修复 |
+|---|---|---|
+| R1 | 幂等账本无上限，且删除后墓碑可能被内存态覆盖，重放会把已删除的子任务复活 | 账本按任务持久化并**有界**（`MAX_REQUEST_LOG = 50`，保留最新键）；删除写墓碑 `outcome:'removed'`；墓碑期内同键重放被判为已处理、不插入；键被逐出后降级为全新请求而非报错 |
+| R2 | 旧记录没有 `requestPlacement` 时，同键改位置重放被误判成"改内容"而拒绝，用户被卡死 | 账本新增 `placementKnown`；旧记录为 `false` 时**跳过位置比较**、只比 title 与 doneWhen，命中即 `ok:true` 并在消息里说明"该记录早于位置跟踪，位置未比较"；新记录仍严格拒绝位置冲突 |
+| R3 | 网络中断或响应不可读时客户端当成"失败"，用户重试可能在服务端已落库的情况下插入第二条 | `store.action` 区分**确定失败**与**歧义失败**（`ambiguous:true`）；歧义时先 `await store.refresh()` 再按 `requestId` 核对：已落库提示"上次已保存"并关表单，未落库才提示"未保存，可安全重试"；删除同样处理；确定失败保留服务端原始原因并提示先核对 |
+| R4 | `set_notice_frequency` 接受未知档位与空 payload，且非法间隔被静默忽略而回复成功 | 入口四道校验：档位白名单、至少一个已识别字段、间隔 1–50 整数、模式仅 `throttled`/`off`/`always`；任一不合法**整请求拒绝**、不改动已存设置，并给出具体原因 |
 ## 2. 验证
 
-对当前源码快照（`index.js` SHA256 前缀 `32AEAE09AD5EB67F`、`client.js` `626EC3D8ECF95D39`）运行：
+对当前源码快照（`index.js` SHA256 前缀 `5B37B1CA6072F860`、`client.js` `E9456E5320E70333`）运行：
 
 | 套件 | 结果 | 覆盖 |
 |---|---|---|
@@ -77,7 +85,7 @@
 | `test-migration.mjs` | 4/4 | v3 manual→v5、v3 scheduled→needs_review、v5 设置不被重置、legacy 迁入 profile |
 | `test-scheduled.mjs` | 13/13 | 下一 occurrence 重置+携带复核、同 occurrence 重投不重置、空计划、autoFinalized 拒绝完成、05:30 重放 |
 | `test-preset-identity.mjs` | 5/5 | 改默认间隔为 5 后仍为 normal、medium 可独立选中、档位重启保留、旧数据推断、未知档位回退 |
-| `probe-r23.mjs` / `probe-r3-client.mjs` | 5+3 | 提示词六档、各档 cadence、requestId 幂等（并发/不同/重启/缺省）、客户端同 tick 双击去重 |
+| `probe-r23.mjs` | 5 | 提示词六档、各档 cadence、requestId 幂等（并发/不同/重启/缺省）、客户端同 tick 双击去重 |
 | `probe-append-render-r1.mjs` | 13/13 | 每种插入位置只渲染 1 个新增表单 |
 | `probe-k1-host.mjs` | 4/4 | 同键同负载重发不重复、同键不同负载 `ok:false` 且不落库、新键正常插入、复用旧键的插入入口同样被拒 |
 | `probe-r4-k1-e2e.mjs` / `probe-r4-k3-e2e.mjs` | 2/2 | 冻结快照的 K1 与 HTTP 静默丢弃均转为 NOT CONFIRMED（`silentDrop=false`、`httpSilentDrop=false`，`tierDesync=false`） |
@@ -88,6 +96,11 @@
 | `probe-r5-host.mjs` | 全部转绿 | `k1.residual` 三项由 `ok:true` 变为 `ok:false` 且 `storedDoneWhenAfter` 仍为 `must keep`；`k1.verdict` 三项仍全 true（精确重放仍去重）；`k3FreshNormalOnly` 由 `every:3` 变为 `every:9`、`k3.http.normalEveryOnly4` 由 `every:7/preset:low` 变为 `every:4/preset:normal`，两处文案均为 `Applied: normal (editable, every N)`；`k3.verdict` 六项全 true |
 | `probe-r5-client.mjs` | 全部转绿 | `k1Client.verdict` 中 `retryWithChangedTitleReusesKey=false`、`thirdStillSameKey=false`，其余四项保持 true；`editFailureClearedUnrelatedAddKey=false`；`k2Client.verdict` 六项全 true |
 | `probe-m2-fingerprint.mjs` | 通过 | M2（清空/反向改完成标准被拒、存储不变）、M2-b（`beforeSubtaskId` 与 `position:"start"` 被拒、显式 `end` 仍去重）、旧记录缺 `requestPlacement` 按 `end` 重放 |
+| `probe-r1-ledger.mjs` | 9/9 | 账本落盘、删除后重放不复活、同键换内容被拒、墓碑记住位置、上限 50 且留最新、被逐出键降级为全新请求、旧记录重建账本、重启后墓碑仍生效、requestId 按任务隔离 |
+| `probe-r2-legacy-placement.mjs` | 4/4 | 旧子任务补 `placementKnown:false`；同键改位置重放 `ok:true` 且不重复插入、消息含 `predates placement tracking` / `position was not compared`；同键改标题仍被拒；新记录仍严格拒绝位置冲突 |
+| `probe-r3-ambiguous-add.mjs` | 4/4 | 先落库再抛 `ECONNRESET` → 只发 1 次 add、只有 1 条同名子任务、表单关闭；纯 `ETIMEDOUT` → 依次出现 `addMaybeSaved`/`addNotSaved`/`retrySafe` 且表单保持；502 且响应体不可读 → 判为歧义并核对后提示；明确拒绝 → 保留原始原因并附 `checkBeforeRetry` |
+| `probe-r4-settings-gate.mjs` | 6/6 | 空 payload、未知档位（含带合法间隔）、0/51/-3/'abc'/null 间隔、未知模式全部 `ok:false` 且磁盘设置不变；合法档位/间隔/模式仍生效；别名 `mid`→5、`default`→normal |
+| `probe-r6-boundary.mjs` | 4/4 | R1 账本上限 50 + 墓碑不复活 + 逐出降级；R2 抹掉 `requestPlacement`/`placementKnown` 后重载，同键改位置重放被接受且无重复；R4 四类非法输入全拒且设置字节不变；R3 客户端含 `ambiguous:true` 与四条文案键，歧义分支确实 `await store.refresh()` 后再判定 |
 
 另有 `probe-edit-subtask.mjs` 7/7、`probe-client-edit-ui.mjs` 8/8、`probe-client-add.mjs` 4/4、`probe-reminder*.mjs`、`probe-notice-mode.mjs`、`probe-notice-rate.mjs`（六档实测 3/4/6/7/0/12 条，含自定义间隔与旧值迁移）、`probe-b1.mjs`（24 组越权写全部拒绝）。
 
@@ -102,15 +115,18 @@
 
 ## 4. 与 0.3.0 / 0.3.1 / 0.3.2 交付包的差异
 
-`task-window-popup.zip` 已重建为 0.3.3，SHA256 见 `task-window-popup.zip.sha256`。0.3.0 的旧包（`cd914e47…a688b2`）、0.3.1 的旧包（`d495f4c4…b02659`）与 0.3.2 的旧包（`c25e8c3d…63a3`）都不再对应本源码。
+`task-window-popup.zip` 已重建为 0.3.4，SHA256 见 `task-window-popup.zip.sha256`。0.3.0–0.3.3 的旧包都不再对应本源码。
 
 ## 5. 陈旧探针说明
 
-`probe-append-render.mjs`、`probe-diag.mjs`、`probe-notice-policy.mjs` 三个探针在冻结的 0.3.1 与 0.3.2 快照上以完全相同的信息失败，属历史遗留、不代表本次回归：
+`probe-append-render.mjs`、`probe-diag.mjs`、`probe-notice-policy.mjs`、`probe-r3-client.mjs` 四个探针断言的是此后被**有意改动**的行为，已移入 `_eval/twp-0304-tests/_superseded/` 并在该目录 `README.md` 中逐条记录替换关系，不再计入回归：
 
-- `probe-append-render.mjs` 的期望值是 0.3.0 重复渲染 bug 的计数（如"底部追加 2 个表单"），该 bug 在 0.3.1 已修，替代品是 `probe-append-render-r1.mjs`（13/13 通过）。
-- `probe-diag.mjs` 是临时诊断脚本，在 `tools.register` 未触发时直接读 `tool.execute`。
-- `probe-notice-policy.mjs` 断言提示词含固定文案 `every 3 tool calls`，该文案在档位化之后已移除。
+- `probe-append-render.mjs`：期望值是 0.3.0 重复渲染 bug 的计数（"底部追加 2 个表单"）；0.3.1 修复后空任务默认不自动展开新建表单。替代品 `probe-append-render-r1.mjs`（13/13）。
+- `probe-diag.mjs`：临时诊断脚本，依赖已移除的模块级 `tool` 导出。替代品 `probe-r6residual-host.mjs`、`probe-r6-boundary.mjs`。
+- `probe-notice-policy.mjs`：断言提示词含固定文案 `every 3 tool calls`，档位化后已移除。替代品 `test-preset-identity.mjs`、`probe-notice-rate.mjs`。
+- `probe-r3-client.mjs`：断言源码字面量 `addRequestId.current = 'add_'`，0.3.3 起改由 `newAddRequestId()` 统一生成。替代品 `probe-r3-ambiguous-add.mjs`、`probe-r6-boundary.mjs` 的 R3 段。
+
+`inspect-new-session.mjs` 是会话日志解压脚本，硬编码了一个已不存在的 session 快照路径，与插件代码无关，不属回归范围。
 
 ## 6. 已知限制
 
@@ -120,6 +136,10 @@
 4. 客户端 UI 仅做语法与接线级验证，尚未做真实鼠标点击的视觉验收。
 5. notice 节流基于调用计数，长任务里仍会有周期性注入；需要彻底静默可选 `off`。六档的间隔是固定的（7/5/3/2），只有“默认”档开放自定义 1–50。
 6. `/state` 的 revision 以全局 `updatedAt` 为准，其他会话写入会让当前会话多刷新一次。
+7. 幂等账本上限 50 条：极端情况下用户在 50 次增删之后重放一个很旧的键，会被当作全新请求处理（不会报错，但也无法再去重）。墓碑不会无限增长。
+8. 旧记录（`placementKnown:false`）只比较 title 与 doneWhen，位置差异被有意忽略；这是为了不把历史数据判成冲突，代价是这类记录的位置无法通过重放纠正。
+9. 歧义失败检测依赖客户端能成功 `refresh()`；若刷新也失败，客户端会保留"可能已保存"的提示而不谎报成功，需要用户自行核对任务条。
+10. `set_notice_frequency` 的白名单是运行时校验，不是类型系统约束；`/action` 与工具入口共用同一套检查。
 
 ## 7. 交付清单
 
