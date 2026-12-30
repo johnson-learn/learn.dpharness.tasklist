@@ -1,5 +1,7 @@
 # 任务弹窗插件交付验收报告 0.3.14
 
+> **当前版本增量（0.4.6，2026-12-30）**：修复 `activeTaskForSession` 将 `needs_review` / `reviewRequired` 与真实 holder 混排、导致较旧的待复核任务抢占自状态注入与默认任务目标的问题。修复后优先选择持有当前步骤的任务，无 holder 时才回退待复核任务；新增 `tests/active-task-priority.test.mjs`，并在 WSL 仓库运行 `tests/active-task-priority.test.mjs` 与 `tests/zero-subtask-queue.test.mjs` 均通过。本文件下方为 0.3.14 历史复核报告，保留作审计记录。
+
 - 插件：`task-window-popup`
 - 版本：`0.3.14`
 - 目标环境：DSH `>=0.2.2-rc.5 <0.5.0`；实测 `0.4.0-rc.1` / Desktop profile

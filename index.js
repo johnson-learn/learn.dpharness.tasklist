@@ -1984,38 +1984,51 @@ function shouldInjectNotice(task, active) {
 
 function activeTaskForSession(sessionId) {
   if (typeof sessionId !== 'string' || sessionId === '') return undefined
-  const runnable = state.tasks
-    .filter(
-      (task) =>
-        task.sessionId === sessionId &&
-        task.status !== 'completed' &&
-        task.status !== 'cancelled' &&
-        (activeSubtask(task) !== undefined ||
-          isPlanlessHolder(task) ||
-          task.reviewRequired === true ||
-          task.status === 'needs_review' ||
-          (task.kind === 'scheduled' && task.status === 'in_progress')),
-    )
+  const open = state.tasks.filter(
+    (task) =>
+      task.sessionId === sessionId &&
+      task.status !== 'completed' &&
+      task.status !== 'cancelled',
+  )
+  const pick = (candidates) => {
+    if (candidates.length === 0) return undefined
+    const sorted = [...candidates]
     // Work through the list in the order the user sees it. Picking the most
     // recently updated task let a newer task jump ahead of an earlier one that
     // was still waiting, so the earlier task was silently skipped.
-    .sort(
-      (a, b) =>
-        (a.createdAt || a.updatedAt || 0) - (b.createdAt || b.updatedAt || 0) ||
-        (a.updatedAt || 0) - (b.updatedAt || 0),
-    )
-  if (runnable.length === 0) return undefined
-  const earliest = runnable[0]
-  // A recently touched task is only a tiebreaker among tasks that start at the
-  // same point; it must never promote a later task past an earlier waiting one.
-  const touchedId = lastTouchedTask.get(sessionId)
-  if (touchedId !== undefined && earliest.id !== touchedId) {
-    const touched = runnable.find((task) => task.id === touchedId)
-    if (touched !== undefined && (touched.createdAt || 0) <= (earliest.createdAt || 0)) {
-      return touched
+      .sort(
+        (a, b) =>
+          (a.createdAt || a.updatedAt || 0) - (b.createdAt || b.updatedAt || 0) ||
+          (a.updatedAt || 0) - (b.updatedAt || 0),
+      )
+    const earliest = sorted[0]
+    // A recently touched task is only a tiebreaker among tasks that start at the
+    // same point; it must never promote a later task past an earlier waiting one.
+    const touchedId = lastTouchedTask.get(sessionId)
+    if (touchedId !== undefined && earliest.id !== touchedId) {
+      const touched = sorted.find((task) => task.id === touchedId)
+      if (touched !== undefined && (touched.createdAt || 0) <= (earliest.createdAt || 0)) {
+        return touched
+      }
     }
+    return earliest
   }
-  return earliest
+  // A task that actually holds the running step is the current work. A task
+  // waiting only for post-turn review must not hijack the injected self-state
+  // from a newer task that has real unfinished work; it remains the fallback
+  // when nobody holds a step.
+  const holders = open.filter(
+    (task) =>
+      taskHoldsStep(task) ||
+      (task.kind === 'scheduled' && task.status === 'in_progress'),
+  )
+  const holder = pick(holders)
+  if (holder !== undefined) return holder
+  return pick(
+    open.filter(
+      (task) => task.reviewRequired === true || task.status === 'needs_review',
+    ),
+  )
 }
 
 function reconcileTurnEnd(sessionId, reasonKind) {

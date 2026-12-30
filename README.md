@@ -66,6 +66,7 @@
 
 ## 验证
 
+- 0.4.6 修复 `activeTaskForSession` 的任务选择优先级：当当前会话仍有真实 holder（持有活动子任务、无子任务的手工 in_progress 任务或进行中的定时任务）时，旧的 `needs_review` / `reviewRequired` 任务不再抢占自状态提示或默认任务目标；只有没有任何 holder 时才回退展示待复核任务。新增 `tests/active-task-priority.test.mjs` 覆盖该优先级。
 - 0.4.5 为 npmjs 重新发布版本（0.4.4 发布后已撤回，npm 版本号不可复用），功能与 0.4.4 相同。
 - 0.4.4 将包名与英文显示名统一为 `task-window-popup`，中文名保持“任务弹窗”，并增加 npmjs 发布工作流。
 - 0.4.3 修复“只填标题、未拆子任务的手工任务排在其他任务后面时，前序任务完成后永远停在待开始”的自动续跑问题，并补充 `tests/zero-subtask-queue.test.mjs` 覆盖队列接续、直接开始、自检指引、暂停不恢复与列表顺序。
