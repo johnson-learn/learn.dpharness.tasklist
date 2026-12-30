@@ -1117,6 +1117,29 @@ const AUTO_CONTINUE_LIMIT_TEXT =
   `Auto-continue stopped after ${AUTO_CONTINUE_LIMIT} steps with this plan unfinished; ` +
   'split the remaining subtasks or tell the user what blocks them.'
 
+// A title-only manual task is still real work the user asked for. It has no
+// subtask to be "active", but while it is `in_progress` the task itself is the
+// session's current step. Treating it as a holder is what lets the queue and
+// auto-continue reach it instead of stranding it in `pending` forever.
+function isPlanlessManualTask(task) {
+  return (
+    task !== null &&
+    task !== undefined &&
+    task.kind === 'manual' &&
+    Array.isArray(task.subtasks) &&
+    task.subtasks.length === 0
+  )
+}
+
+function isPlanlessHolder(task) {
+  return isPlanlessManualTask(task) && task.status === 'in_progress'
+}
+
+function taskHoldsStep(task) {
+  if (task === null || task === undefined) return false
+  return activeSubtask(task) !== undefined || isPlanlessHolder(task)
+}
+
 // The plan is unfinished while a subtask is still waiting or running. This is the
 // authority the user asked for: the list drives execution, so any pending or
 // running subtask keeps the turn alive regardless of the task's own status.
@@ -1135,6 +1158,7 @@ function needsContinuation(task) {
   if (task.status === 'cancelled' || task.status === 'completed') return false
   if (isAwaitingConfirmation(task)) return false
   if (!Array.isArray(task.subtasks)) return false
+  if (task.subtasks.length === 0) return task.status === 'in_progress'
   return task.subtasks.some((sub) => sub.status === 'pending' || sub.status === 'in_progress')
 }
 
@@ -1167,6 +1191,16 @@ function continuationText(task, active) {
   const total = task.subtasks.length
   const done = task.subtasks.filter((sub) => sub.status === 'completed').length
   const remaining = task.subtasks.filter((sub) => sub.status === 'pending').length
+  if (total === 0) {
+    return [
+      '<system-reminder>',
+      `AUTO-CONTINUE: the turn was about to close while the task "${clipText(task.title, 100)}" is unfinished and has no subtasks planned yet.`,
+      `Task id: ${task.id}`,
+      `Next: define 3–7 concrete subtasks with doneWhen via task_window {"action":"add_subtask","taskId":"${task.id}","title":"<subtask title>","doneWhen":"<acceptance criterion>"} (one call per subtask) before doing more work.`,
+      'Do not restate the plan and do not ask the user to continue: add the subtasks, then keep working until every subtask is checked, or tell the user exactly what blocks you.',
+      '</system-reminder>',
+    ].join('\n')
+  }
   const lines = [
     '<system-reminder>',
     `AUTO-CONTINUE: the turn was about to close while the plan "${clipText(task.title, 100)}" is unfinished (${done}/${total} done, ${remaining} pending).`,
@@ -1615,7 +1649,7 @@ function sessionStepHolder(sessionId, exceptTaskId) {
       task.id !== exceptTaskId &&
       task.status !== 'cancelled' &&
       task.status !== 'completed' &&
-      activeSubtask(task) !== undefined,
+      taskHoldsStep(task),
   )
 }
 
@@ -1637,11 +1671,17 @@ function promoteQueuedTask(task, { ignoreOtherRunning = false } = {}) {
   if (task === null || task === undefined) return false
   if (task.parked === true) return false
   if (task.status !== 'pending') return false
-  if (!Array.isArray(task.subtasks) || task.subtasks.length === 0) return false
+  if (!Array.isArray(task.subtasks)) return false
+  const planless = isPlanlessManualTask(task)
+  if (task.subtasks.length === 0 && !planless) return false
   if (activeSubtask(task) !== undefined) return false
-  if (!task.subtasks.some((sub) => sub.status === 'pending')) return false
+  if (!planless && !task.subtasks.some((sub) => sub.status === 'pending')) return false
   if (!ignoreOtherRunning && hasRunningStepInSession(task.sessionId, task.id)) return false
   task.status = 'in_progress'
+  if (planless) {
+    task.updatedAt = nowMs()
+    return true
+  }
   const started = ensureActiveSubtask(task)
   if (started === null) {
     task.status = 'pending'
@@ -1664,7 +1704,7 @@ function enforceSingleHolder(sessionId) {
       task.sessionId === sessionId &&
       task.status !== 'cancelled' &&
       task.status !== 'completed' &&
-      activeSubtask(task) !== undefined,
+      taskHoldsStep(task),
   )
   if (holders.length <= 1) return false
   holders.sort(
@@ -1675,7 +1715,14 @@ function enforceSingleHolder(sessionId) {
   let changed = false
   for (const extra of holders.slice(1)) {
     const active = activeSubtask(extra)
-    if (active === undefined) continue
+    if (active === undefined) {
+      if (isPlanlessHolder(extra)) {
+        extra.status = 'pending'
+        extra.updatedAt = nowMs()
+        changed = true
+      }
+      continue
+    }
     // A step that never ran is returned to pending so it is not lost; it will be
     // started for real when this task reaches the front of the queue.
     active.status = 'pending'
@@ -1707,7 +1754,7 @@ function reviveStalledSession(sessionId) {
         (task.status === 'in_progress' || task.status === 'pending') &&
         Array.isArray(task.subtasks) &&
         activeSubtask(task) === undefined &&
-        task.subtasks.some((sub) => sub.status === 'pending') &&
+        (task.subtasks.length === 0 || task.subtasks.some((sub) => sub.status === 'pending')) &&
         !isAwaitingConfirmation(task),
     )
     .sort(
@@ -1718,10 +1765,12 @@ function reviveStalledSession(sessionId) {
   if (candidate === undefined) return false
   const previous = candidate.status
   candidate.status = 'in_progress'
-  const started = ensureActiveSubtask(candidate)
-  if (started === null) {
-    candidate.status = previous
-    return false
+  if (candidate.subtasks.length > 0) {
+    const started = ensureActiveSubtask(candidate)
+    if (started === null) {
+      candidate.status = previous
+      return false
+    }
   }
   candidate.updatedAt = nowMs()
   return true
@@ -1764,6 +1813,7 @@ function promoteQueuedTasks() {
 }
 
 function promoteQueuedCandidate(task) {
+  const planlessManual = isPlanlessManualTask(task) && task.status === 'pending'
   return (
     // A parked task is not waiting for its turn; the user took it out of the
     // rotation on purpose, so the queue repair must leave it alone.
@@ -1774,9 +1824,11 @@ function promoteQueuedCandidate(task) {
     // needs_review/completed, and auto-continue is manual-only.
     task.status === 'pending' &&
     Array.isArray(task.subtasks) &&
-    task.subtasks.length > 0 &&
     activeSubtask(task) === undefined &&
-    task.subtasks.some((sub) => sub.status === 'pending')
+    (
+      (task.subtasks.length > 0 && task.subtasks.some((sub) => sub.status === 'pending')) ||
+      planlessManual
+    )
   )
 }
 
@@ -1822,6 +1874,12 @@ function checkpointText(task) {
   if (task === null || task === undefined) return ''
   const active = activeSubtask(task)
   if (active === undefined) {
+    if (isPlanlessHolder(task)) {
+      return '\nSELF-STATE: no subtasks planned yet.'
+        + '\nAdd 3–7 concrete subtasks with doneWhen via'
+        + ` task_window {"action":"add_subtask","taskId":"${task.id}","title":"<subtask title>","doneWhen":"<acceptance criterion>"}`
+        + ' before doing more work.'
+    }
     return task.subtasks.length > 0 && allSubtasksDone(task)
       ? '\nSELF-STATE: all subtasks are complete; no active subtask.'
       : ''
@@ -1855,6 +1913,10 @@ function selfStateText(task, active) {
     } else {
       lines.push('Current: no subtask planned')
       lines.push(`Plan: ${task.subtasks.length} subtask(s)${task.kind === 'scheduled' ? `; scheduled runs need at least ${SCHEDULED_MIN_SUBTASKS}` : ''}`)
+      if (isPlanlessManualTask(task)) {
+        lines.push(`Task id: ${task.id}`)
+        lines.push('PLAN INCOMPLETE: add 3–7 concrete subtasks with doneWhen via task_window {"action":"add_subtask","taskId":"' + task.id + '","title":"<subtask title>","doneWhen":"<acceptance criterion>"} before doing more work.')
+      }
     }
   } else {
     const index = task.subtasks.indexOf(active) + 1
@@ -1873,7 +1935,11 @@ function selfStateText(task, active) {
   if (task.reviewRequired) {
     lines.push('REVIEW REQUIRED: this task has auto-finalized or under-planned subtasks; do not call it completed until each is checked with evidence.')
   }
-  lines.push('If the current subtask is complete, call task_window check with status "completed" and evidence before starting anything else. If the plan changed, update subtasks immediately.')
+  lines.push(
+    isPlanlessManualTask(task)
+      ? 'Start by adding the first subtask, then work through the plan; do not stop or ask the user to continue while work remains.'
+      : 'If the current subtask is complete, call task_window check with status "completed" and evidence before starting anything else. If the plan changed, update subtasks immediately.',
+  )
   return lines.join('\n')
 }
 
@@ -1925,6 +1991,7 @@ function activeTaskForSession(sessionId) {
         task.status !== 'completed' &&
         task.status !== 'cancelled' &&
         (activeSubtask(task) !== undefined ||
+          isPlanlessHolder(task) ||
           task.reviewRequired === true ||
           task.status === 'needs_review' ||
           (task.kind === 'scheduled' && task.status === 'in_progress')),
@@ -2623,7 +2690,6 @@ function applyAction(action, raw) {
             const queued = sessionId !== '' && hasRunningStepInSession(sessionId, '')
             if (requested === 'in_progress' && queued) return 'pending'
             if (requested !== '') return requested
-            if (subtasks.length === 0) return 'pending'
             return queued ? 'pending' : 'in_progress'
           })(),
           requiresConfirmation: canonical.requiresConfirmation,
@@ -3970,6 +4036,7 @@ export function apply(ctx, config = {}) {
           const active = activeSubtask(task)
           if (
             active === undefined &&
+            !isPlanlessHolder(task) &&
             task.kind !== 'scheduled' &&
             task.reviewRequired !== true &&
             task.status !== 'needs_review'
