@@ -2,11 +2,10 @@ name: publish-package
 
 # Publish this plugin to the GitHub npm registry.
 #
-# The repository manifest is deliberately NOT edited: it stays "private": true
-# with an unscoped name, because that is the exact byte content the review
-# reports fingerprint and the shape the plugin loader expects on disk. The
-# scoped name, private:false and publishConfig are injected into a staging copy
-# here, and a follow-up step asserts the staged diff is exactly those keys.
+# The repository manifest stays public (no private flag) with its unscoped
+# loader name, and the package metadata is release-ready. The scoped name and
+# publishConfig required by GitHub Packages are injected only into a staging
+# copy; assertions below prove that no other manifest keys differ.
 
 on:
   push:
@@ -15,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to publish (e.g. v1.2.5)'
+        description: 'Existing tag to publish (e.g. v1.3.0)'
         required: true
 
 permissions:
@@ -66,14 +65,17 @@ jobs:
           node --input-type=module -e '
             import fs from "node:fs";
             const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if ("private" in p) {
+              console.error("::error::repository manifest must not be private");
+              process.exit(1);
+            }
             p.name = "@johnson-learn/dsh-task-window-popup";
-            delete p.private;
             p.publishConfig = { registry: "https://npm.pkg.github.com", access: "public" };
             fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");
             console.log("staged name:", p.name, "version:", p.version);
           '
 
-      - name: Assert the staged diff is only name/private/publishConfig
+      - name: Assert the staged diff is only name and publishConfig
         env:
           SRC: ${{ github.workspace }}/package.json
         run: |
@@ -83,7 +85,11 @@ jobs:
             import fs from "node:fs";
             const a = JSON.parse(fs.readFileSync(process.env.SRC, "utf8"));
             const b = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            const allowed = new Set(["name", "private", "publishConfig"]);
+            if ("private" in a || "private" in b) {
+              console.error("::error::private must not be present in the repository or staged manifest");
+              process.exit(1);
+            }
+            const allowed = new Set(["name", "publishConfig"]);
             const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
             const unexpected = [...keys].filter(
               (k) => !allowed.has(k) && JSON.stringify(a[k]) !== JSON.stringify(b[k]),
@@ -95,10 +101,7 @@ jobs:
             if (b.name !== "@johnson-learn/dsh-task-window-popup") {
               console.error("::error::staged name is wrong"); process.exit(1);
             }
-            if ("private" in b) {
-              console.error("::error::private is still set"); process.exit(1);
-            }
-            console.log("manifest diff is exactly name/private/publishConfig");
+            console.log("manifest diff is exactly name and publishConfig");
           '
 
       - name: Show the tarball contents
@@ -183,9 +186,13 @@ jobs:
 
             // package.json is the one member the staging step is allowed to
             // rewrite; compare it structurally against the allowed keys only.
-            const allowed = new Set(["name", "private", "publishConfig"]);
+            const allowed = new Set(["name", "publishConfig"]);
             const a = JSON.parse(read(path.join(tagRoot, "package.json")).toString("utf8"));
             const b = JSON.parse(read(path.join(pkgRoot, "package.json")).toString("utf8"));
+            if ("private" in a || "private" in b) {
+              console.error("::error::private must not be present in the tag or published manifest");
+              process.exit(1);
+            }
             const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
             const unexpected = [...keys].filter(
               (k) => !allowed.has(k) && JSON.stringify(a[k]) !== JSON.stringify(b[k]),
@@ -198,15 +205,11 @@ jobs:
               console.error("::error::published name is wrong: " + b.name);
               process.exit(1);
             }
-            if ("private" in b) {
-              console.error("::error::published manifest is still private");
-              process.exit(1);
-            }
             if (b.version !== a.version) {
               console.error("::error::published version differs from the tag");
               process.exit(1);
             }
-            console.log("published manifest differs from the tag only in name/private/publishConfig");
+            console.log("published manifest differs from the tag only in name and publishConfig");
 
             // Every other member must match the tag byte for byte.
             const expected = published.filter((rel) => rel !== "package.json");
