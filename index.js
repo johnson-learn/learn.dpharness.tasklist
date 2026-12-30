@@ -47,8 +47,6 @@ const MAX_SUBTASKS = 100
 // forgets keys once it rolls over: a retried request then looks new, which either
 // resurrects a subtask the user deleted or duplicates a task. Capacity limits are
 // deliberately absent here; only an explicit delete or clear removes a key.
-const MAX_TOMBSTONES = 5000
-const MAX_CREATE_KEYS = 5000
 // A notice every tool result costs tokens on every call; pay only when the
 // state actually changed or the self-check went overdue.
 const SELF_STATE_RECHECK_CALLS = 3
@@ -466,6 +464,12 @@ function normalizeTask(raw) {
     notes,
     priority: PRIORITIES.includes(raw.priority) ? raw.priority : 'medium',
     status: rawStatus === 'completed' && reviewRequired ? 'needs_review' : rawStatus,
+    // `pending` means two different things and they must not be confused: a task
+    // QUEUED behind another one waits for its turn and must be promoted, while a
+    // task the user PARKED must stay put. Without this flag set_status(pending)
+    // was undone by the queue repair on the very next read, so the user could
+    // never take a task out of the rotation.
+    parked: raw.parked === true,
     requiresConfirmation: raw.requiresConfirmation === true,
     confirmation,
     planRevision: Number.isFinite(Number(raw.planRevision)) && Number(raw.planRevision) >= 1
@@ -509,8 +513,10 @@ function emptyState() {
 // This is a MAP, not a list. A bounded list loses the key when it rolls over and
 // the retry then looks brand new; because the failure is silent, a resurrection
 // only shows up later as a subtask the user had deleted coming back. Keys are
-// therefore never evicted by volume: `MAX_TOMBSTONES` only bounds a load-time
-// sanity pass against a hand-edited file, and is far above any real session.
+// therefore never evicted by volume - not on write, and not when loading a file
+// back either. A load-time capacity window is the same bug wearing a different
+// hat: it kept the OLDEST N keys and dropped the newest, so the keys a session
+// was most likely to retry were exactly the ones forgotten.
 function normalizeSubtaskKeyRecord(raw) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const title = typeof raw.title === 'string' ? raw.title : ''
@@ -533,15 +539,12 @@ function normalizeSubtaskKeyRecord(raw) {
 function normalizeSubtaskKeys(raw) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
   const result = {}
-  let count = 0
   for (const [key, value] of Object.entries(raw)) {
     const requestId = typeof key === 'string' ? key.trim() : ''
     if (requestId === '') continue
     const record = normalizeSubtaskKeyRecord(value)
     if (record === null) continue
     result[requestId] = record
-    count += 1
-    if (count >= MAX_TOMBSTONES) break
   }
   return result
 }
@@ -629,23 +632,303 @@ function normalizeCreateKeyRecord(raw) {
   return {
     title,
     subtaskCount: Number.isFinite(Number(raw.subtaskCount)) ? Math.floor(Number(raw.subtaskCount)) : -1,
+    // A recorder that stored no payload leaves this empty; comparisons treat an
+    // empty signature as "unknown" instead of "mismatched".
+    signature: typeof raw.signature === 'string' ? raw.signature : '',
     taskId: typeof raw.taskId === 'string' ? raw.taskId : '',
     outcome: raw.outcome === 'removed' ? 'removed' : 'created',
     at: Number.isFinite(Number(raw.at)) ? Number(raw.at) : nowMs(),
   }
 }
 
+// One definition of "what this create request asks for", used BOTH to build the
+// task and to sign the idempotency ledger. A create accepts several shapes: a
+// subtask may be a plain string or an object, its text is trimmed, blank rows are
+// dropped, and the list is cut to MAX_SUBTASKS. Signing the RAW payload while
+// storing the signature of the NORMALISED one made a byte-identical retry look
+// like a different request: the caller was told to fetch a fresh key, and a user
+// who followed that advice while the first write had landed got a second task.
+function normalizeCreateSubtask(sub) {
+  const text =
+    typeof sub === 'string'
+      ? sub.trim()
+      : sub !== null && typeof sub === 'object' && typeof sub.title === 'string'
+        ? sub.title.trim()
+        : ''
+  if (text === '') return null
+  const doneWhen =
+    sub !== null && typeof sub === 'object' && typeof sub.doneWhen === 'string'
+      ? sub.doneWhen.trim()
+      : ''
+  const status =
+    sub !== null && typeof sub === 'object' && SUBTASK_STATUSES.includes(sub.status)
+      ? sub.status
+      : sub !== null && typeof sub === 'object' && sub.done === true
+        ? 'completed'
+        : 'pending'
+  const evidence =
+    sub !== null && typeof sub === 'object' && typeof sub.evidence === 'string'
+      ? sub.evidence.trim()
+      : ''
+  return { title: text, doneWhen, status, evidence }
+}
+
+function normalizeCreateSubtasks(raw) {
+  return Array.isArray(raw)
+    ? raw
+        .slice(0, MAX_SUBTASKS)
+        .map((sub) => normalizeCreateSubtask(sub))
+        .filter(Boolean)
+    : []
+}
+
+// The canonical, deterministic form of a create payload. Only fields READ FROM
+// THE REQUEST belong here: the resolved task status depends on whether another
+// task currently holds the session step, so signing it would refuse a legitimate
+// replay just because the queue moved. `requestedStatus`/placement record what the
+// caller asked for instead.
+function canonicalCreatePayload(payload, title) {
+  const after =
+    typeof payload.afterTaskId === 'string' && payload.afterTaskId !== '' ? payload.afterTaskId : ''
+  const before =
+    typeof payload.beforeTaskId === 'string' && payload.beforeTaskId !== '' ? payload.beforeTaskId : ''
+  return {
+    title,
+    notes: typeof payload.notes === 'string' ? payload.notes : '',
+    subtasks: normalizeCreateSubtasks(payload.subtasks),
+    priority: PRIORITIES.includes(payload.priority) ? payload.priority : 'medium',
+    requiresConfirmation: payload.requiresConfirmation === true,
+    requestedStatus: STATUSES.includes(payload.status) ? payload.status : '',
+    afterTaskId: after,
+    beforeTaskId: before,
+  }
+}
+
+// A single JSON value rather than a delimiter-joined string. Joining subtask
+// title and doneWhen with "|" made the inverse ambiguous exactly when a title
+// contained one: the record was then treated as "no payload stored" and the
+// conflict message blamed a legacy record instead of naming the real change.
+function createPayloadSignature(canonical) {
+  return JSON.stringify({
+    v: 2,
+    title: canonical.title,
+    notes: canonical.notes,
+    subtasks: canonical.subtasks.map((sub) => [sub.title, sub.doneWhen, sub.status, sub.evidence]),
+    priority: canonical.priority,
+    requiresConfirmation: canonical.requiresConfirmation,
+    requestedStatus: canonical.requestedStatus,
+    afterTaskId: canonical.afterTaskId,
+    beforeTaskId: canonical.beforeTaskId,
+  })
+}
+
+// A signature written before the canonical form existed (or derived from a task
+// that is already on disk) cannot answer for priority/confirmation/placement, so
+// the fields it never recorded are marked UNKNOWN (null) and skipped by the
+// comparison. Filling them with a plausible default ("", "pending", "medium")
+// does not work: the default is indistinguishable from a caller who really asked
+// for it, so a byte-identical replay of a legacy create was refused with
+// "stored pending, requested completed" for a status the record never held.
+function parseCreateSignature(signature) {
+  if (typeof signature !== 'string' || signature === '') return null
+  if (signature.startsWith('{')) {
+    let parsed
+    try {
+      parsed = JSON.parse(signature)
+    } catch {
+      return null
+    }
+    if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.subtasks)) return null
+    if (typeof parsed.title !== 'string' || typeof parsed.notes !== 'string') return null
+    const subtasks = []
+    for (const row of parsed.subtasks) {
+      if (!Array.isArray(row) || typeof row[0] !== 'string') return null
+      subtasks.push({
+        title: row[0],
+        doneWhen: typeof row[1] === 'string' ? row[1] : '',
+        status: typeof row[2] === 'string' ? row[2] : 'pending',
+        evidence: typeof row[3] === 'string' ? row[3] : '',
+      })
+    }
+    // A v2 row carries all four subtask fields; a row written before that only
+    // had title/doneWhen, and the missing pair must stay unknown rather than
+    // default to the "fresh" value.
+    return {
+      partial: false,
+      title: parsed.title,
+      notes: parsed.notes,
+      subtasks: subtasks.map((sub, index) => {
+        const row = Array.isArray(parsed.subtasks[index]) ? parsed.subtasks[index] : []
+        return {
+          title: sub.title,
+          doneWhen: sub.doneWhen,
+          status: typeof row[2] === 'string' ? row[2] : null,
+          evidence: typeof row[3] === 'string' ? row[3] : null,
+        }
+      }),
+      priority: typeof parsed.priority === 'string' ? parsed.priority : null,
+      requiresConfirmation:
+        typeof parsed.requiresConfirmation === 'boolean' ? parsed.requiresConfirmation : null,
+      requestedStatus: typeof parsed.requestedStatus === 'string' ? parsed.requestedStatus : null,
+      afterTaskId: typeof parsed.afterTaskId === 'string' ? parsed.afterTaskId : null,
+      beforeTaskId: typeof parsed.beforeTaskId === 'string' ? parsed.beforeTaskId : null,
+    }
+  }
+  // Version 1: `title=…\u0001notes=…\u0001subtasks=N\u0001"t"|"d"…`.
+  const parts = signature.split('\u0001')
+  if (parts.length < 3) return null
+  if (!parts[0].startsWith('title=') || !parts[1].startsWith('notes=') || !parts[2].startsWith('subtasks=')) {
+    return null
+  }
+  const readJson = (text) => {
+    try {
+      const value = JSON.parse(text)
+      return typeof value === 'string' ? value : null
+    } catch {
+      return null
+    }
+  }
+  const title = readJson(parts[0].slice('title='.length))
+  const notes = readJson(parts[1].slice('notes='.length))
+  const count = Number(parts[2].slice('subtasks='.length))
+  if (title === null || notes === null || !Number.isFinite(count)) return null
+  const subtasks = []
+  for (const part of parts.slice(3)) {
+    // The separator is ambiguous on its own: JSON.stringify leaves "|" alone,
+    // so a title or doneWhen containing one gives several candidate splits.
+    // Accept the split only when BOTH halves are valid JSON strings; that is
+    // deterministic, and a record that cannot be read that way is treated as
+    // unreadable instead of being silently mis-parsed.
+    let parsedRow = null
+    for (let split = part.indexOf('|'); split !== -1; split = part.indexOf('|', split + 1)) {
+      const subTitle = readJson(part.slice(0, split))
+      const doneWhen = readJson(part.slice(split + 1))
+      if (subTitle !== null && doneWhen !== null) {
+        parsedRow = { title: subTitle, doneWhen, status: 'pending', evidence: '' }
+        break
+      }
+    }
+    if (parsedRow === null) return null
+    subtasks.push(parsedRow)
+  }
+  if (subtasks.length !== count) return null
+  // v1 kept only `title|doneWhen` per row, and nothing about priority,
+  // confirmation, the requested task status or placement. Those stay null.
+  return {
+    partial: true,
+    title,
+    notes,
+    subtasks: subtasks.map((sub) => ({
+      title: sub.title,
+      doneWhen: sub.doneWhen,
+      status: null,
+      evidence: null,
+    })),
+    priority: null,
+    requiresConfirmation: null,
+    requestedStatus: null,
+    afterTaskId: null,
+    beforeTaskId: null,
+  }
+}
+
+// A legacy record has no opinion about fields it never stored. `null` on the
+// stored side means exactly that, and comparing it would report a difference that
+// does not exist — which is what refused every byte-identical replay of a create
+// made before status/evidence/placement were recorded.
+function fieldKnown(stored) {
+  return stored !== null && stored !== undefined
+}
+
+// Field-by-field, so the refusal names what actually differs. Empty means the
+// payloads matched and this is not a conflict at all.
+function describeCreateDifference(stored, requested) {
+  if (stored === null || requested === null) return []
+  const differences = []
+  const differs = (before, after) => fieldKnown(before) && before !== after
+  if (differs(stored.title, requested.title)) {
+    differences.push(`title (stored ${JSON.stringify(stored.title)}, requested ${JSON.stringify(requested.title)})`)
+  }
+  if (differs(stored.notes, requested.notes)) {
+    differences.push(`notes (stored ${JSON.stringify(stored.notes)}, requested ${JSON.stringify(requested.notes)})`)
+  }
+  if (stored.subtasks.length !== requested.subtasks.length) {
+    differences.push(
+      `subtask count (stored ${stored.subtasks.length}, requested ${requested.subtasks.length})`,
+    )
+  }
+  const shared = Math.min(stored.subtasks.length, requested.subtasks.length)
+  for (let index = 0; index < shared; index += 1) {
+    const before = stored.subtasks[index]
+    const after = requested.subtasks[index]
+    if (differs(before.title, after.title)) {
+      differences.push(
+        `subtask ${index + 1} title (stored ${JSON.stringify(before.title)}, requested ${JSON.stringify(after.title)})`,
+      )
+    }
+    if (differs(before.doneWhen, after.doneWhen)) {
+      differences.push(
+        `subtask ${index + 1} doneWhen (stored ${JSON.stringify(before.doneWhen)}, ` +
+          `requested ${JSON.stringify(after.doneWhen)})`,
+      )
+    }
+    // Checked BEFORE the value comparison: a record that predates status
+    // tracking stored no status, so the request cannot contradict it.
+    if (differs(before.status, after.status)) {
+      differences.push(
+        `subtask ${index + 1} status (stored ${JSON.stringify(before.status)}, requested ${JSON.stringify(after.status)})`,
+      )
+    }
+    if (differs(before.evidence, after.evidence)) {
+      differences.push(
+        `subtask ${index + 1} evidence (stored ${JSON.stringify(before.evidence)}, ` +
+          `requested ${JSON.stringify(after.evidence)})`,
+      )
+    }
+  }
+  if (differs(stored.priority, requested.priority)) {
+    differences.push(`priority (stored ${JSON.stringify(stored.priority)}, requested ${JSON.stringify(requested.priority)})`)
+  }
+  if (differs(stored.requiresConfirmation, requested.requiresConfirmation)) {
+    differences.push(
+      `requiresConfirmation (stored ${stored.requiresConfirmation}, requested ${requested.requiresConfirmation})`,
+    )
+  }
+  if (differs(stored.requestedStatus, requested.requestedStatus)) {
+    differences.push(
+      `requested status (stored ${JSON.stringify(stored.requestedStatus)}, ` +
+        `requested ${JSON.stringify(requested.requestedStatus)})`,
+    )
+  }
+  if (differs(stored.afterTaskId, requested.afterTaskId)) {
+    differences.push(
+      `afterTaskId (stored ${JSON.stringify(stored.afterTaskId)}, requested ${JSON.stringify(requested.afterTaskId)})`,
+    )
+  }
+  if (differs(stored.beforeTaskId, requested.beforeTaskId)) {
+    differences.push(
+      `beforeTaskId (stored ${JSON.stringify(stored.beforeTaskId)}, requested ${JSON.stringify(requested.beforeTaskId)})`,
+    )
+  }
+  return differences
+}
+
+// Whether a replay asks for the same work. A partial record is compared on the
+// fields it kept; a full record is compared on everything.
+function createPayloadsDiffer(stored, requested) {
+  if (stored === null || requested === null) return true
+  if (describeCreateDifference(stored, requested).length > 0) return true
+  return false
+}
+
 function normalizeCreateKeys(raw) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
   const result = {}
-  let count = 0
   for (const [key, value] of Object.entries(raw)) {
     if (typeof key !== 'string' || key === '') continue
     const record = normalizeCreateKeyRecord(value)
     if (record === null) continue
     result[key] = record
-    count += 1
-    if (count >= MAX_CREATE_KEYS) break
   }
   return result
 }
@@ -931,6 +1214,37 @@ function maybeContinueTurn(agent, sessionId) {
   if (typeof sessionId !== 'string' || sessionId === '') return false
   const task = continuationTarget(sessionId)
   if (task === undefined) return false
+  // Everything this function is about to mutate, captured BEFORE any of it.
+  // Restoring only `status` was too narrow: the resume also flips
+  // `reviewRequired` and `ensureActiveSubtask` promotes a pending subtask to
+  // in_progress, so a failed steer left the disk claiming a *different* step was
+  // running than the one the model had been looking at, and the review debt had
+  // silently disappeared.
+  const before = {
+    status: task.status,
+    reviewRequired: task.reviewRequired,
+    updatedAt: task.updatedAt,
+    subtasks: task.subtasks.map((sub) => ({
+      id: sub.id,
+      status: sub.status,
+      done: sub.done,
+      autoFinalized: sub.autoFinalized,
+      updatedAt: sub.updatedAt,
+    })),
+  }
+  const restoreBefore = () => {
+    task.status = before.status
+    task.reviewRequired = before.reviewRequired
+    task.updatedAt = before.updatedAt
+    for (const saved of before.subtasks) {
+      const sub = task.subtasks.find((item) => item.id === saved.id)
+      if (sub === undefined) continue
+      sub.status = saved.status
+      sub.done = saved.done
+      sub.autoFinalized = saved.autoFinalized
+      sub.updatedAt = saved.updatedAt
+    }
+  }
   const used = autoContinueCount.get(sessionId) ?? 0
   if (used >= AUTO_CONTINUE_LIMIT) {
     // The cap is a real answer, not a silent stop: record it on the task so the
@@ -953,13 +1267,20 @@ function maybeContinueTurn(agent, sessionId) {
   const resumed = resumeForContinuation(task)
   if (activeSubtask(task) === undefined) ensureActiveSubtask(task)
   const active = activeSubtask(task)
+  const mutated =
+    resumed ||
+    active === undefined ||
+    before.subtasks.some((saved) => {
+      const sub = task.subtasks.find((item) => item.id === saved.id)
+      return sub !== undefined && sub.status !== saved.status
+    })
   if (resumed) {
     try {
       saveState()
     } catch (error) {
       console.error('[task-window-popup] could not persist the resumed task:', error)
       // Could not persist the resume: undo it so memory matches the disk.
-      task.status = 'needs_review'
+      restoreBefore()
       return false
     }
   }
@@ -967,8 +1288,10 @@ function maybeContinueTurn(agent, sessionId) {
     agent.steer(continuationMessage(task, active))
   } catch (error) {
     console.error('[task-window-popup] could not steer this turn:', error)
-    if (resumed) {
-      task.status = 'needs_review'
+    if (mutated) {
+      // Restore the WHOLE pre-steer shape, not just status: the resume clears the
+      // review debt and the subtask promotion changes which step looks running.
+      restoreBefore()
       try {
         saveState()
       } catch {
@@ -1187,8 +1510,81 @@ function refreshReviewRequired(task) {
   return task.reviewRequired
 }
 
+// A subtask is the unit of "current step", so a task may run at most one of
+// them. Two running steps in one task is not a cosmetic state: the turn-end
+// reconciler finalizes only the first, the second keeps the session's step
+// hostage, and `activeSubtask` reports a step nobody is working on. Every write
+// path normalizes through here instead of trusting its caller.
+function enforceSingleActiveSubtask(task) {
+  if (task === null || task === undefined || !Array.isArray(task.subtasks)) return null
+  const active = task.subtasks.filter((sub) => sub.status === 'in_progress')
+  if (active.length === 0) return null
+  // Keep the step the user is looking at. Without an explicit marker the first
+  // in list order wins, which matches the rendering order of the panel.
+  const keep =
+    active.find((sub) => sub.id === task.currentSubtaskId) ?? active[0]
+  let changed = false
+  for (const extra of active) {
+    if (extra.id === keep.id) continue
+    // Returned to the queue, not completed: it never ran, so its work is still
+    // owed and it becomes the next step after the kept one finishes.
+    extra.status = 'pending'
+    extra.done = false
+    extra.autoFinalized = false
+    extra.updatedAt = nowMs()
+    changed = true
+  }
+  return changed ? keep : null
+}
+
+// Rejecting is honest here: silently demoting the caller's step left the tool
+// answering "set to in_progress" about a subtask that was still pending.
+function activeSubtaskConflict(task, sub) {
+  const active = activeSubtask(task)
+  if (active === undefined || active.id === sub.id) return null
+  return (
+    `Cannot run "${sub.title}" yet: "${active.title}" is already the active subtask of ` +
+    `"${task.title}". Finish it with check(status:"completed", evidence:"...") or move it ` +
+    'back to pending before starting another one.'
+  )
+}
+
+// Taking this session's current step is a START event, whether it starts queued
+// work, resumes review work, or reopens finished work: it must obey the same
+// one-holder-per-session rule as every other start path. The queue guard only
+// covered `status === 'pending'`, so a completed task skipped it, the fields were
+// written, and ensureActiveSubtask then demoted the task again - the tool
+// answered "in_progress" about a subtask that stayed pending, and the old
+// completion was already destroyed. Checked before any field changes for that
+// reason.
+//
+// The wording follows the task's own status: a queued task is being STARTED, a
+// reviewed one RESUMED, a finished one REOPENED. Using one verb for all three
+// told the caller to reopen work that had never been finished.
+function stepHolderConflict(task, consequence = '') {
+  if (task === null || task === undefined) return null
+  if (typeof task.sessionId !== 'string' || task.sessionId === '') return null
+  const holder = sessionStepHolder(task.sessionId, task.id)
+  if (holder === undefined) return null
+  const verb =
+    task.status === 'pending' ? 'start' : task.status === 'needs_review' ? 'resume' : 'reopen'
+  const target = typeof task.title === 'string' && task.title !== '' ? `"${task.title}"` : 'this task'
+  return (
+    `Cannot ${verb} ${target} yet: "${holder.title}" holds this session's current ` +
+    `step. Finish or cancel it first, then ${verb} this one.` +
+    // A caller needs to know whether the failed call changed anything; a bare
+    // "cannot start" left a refused checkpoint reading like an accepted one.
+    (consequence === '' ? '' : ` ${consequence}`)
+  )
+}
+
 function ensureActiveSubtask(task) {
   if (task.status !== 'in_progress') return null
+  // Repair before consulting. A task carrying two running steps used to look
+  // "already active" here and be skipped, while the turn-end reconciler
+  // finalized only the first one — so the extra step survived as a phantom
+  // holder and the plan never advanced.
+  enforceSingleActiveSubtask(task)
   if (task.subtasks.some((sub) => sub.status === 'in_progress')) return null
   // ONE holder per session, enforced at the single choke point every start path
   // goes through. Starting a subtask from a task that does not hold the current
@@ -1239,6 +1635,7 @@ function hasRunningStepInSession(sessionId, exceptTaskId) {
 
 function promoteQueuedTask(task, { ignoreOtherRunning = false } = {}) {
   if (task === null || task === undefined) return false
+  if (task.parked === true) return false
   if (task.status !== 'pending') return false
   if (!Array.isArray(task.subtasks) || task.subtasks.length === 0) return false
   if (activeSubtask(task) !== undefined) return false
@@ -1306,6 +1703,7 @@ function reviveStalledSession(sessionId) {
       (task) =>
         task.sessionId === sessionId &&
         task.kind === 'manual' &&
+        task.parked !== true &&
         (task.status === 'in_progress' || task.status === 'pending') &&
         Array.isArray(task.subtasks) &&
         activeSubtask(task) === undefined &&
@@ -1336,6 +1734,13 @@ function promoteQueuedTasks() {
     if (task.sessionId !== null && task.sessionId !== undefined) sessions.add(task.sessionId)
   }
   for (const sessionId of sessions) {
+    // Repair per-task duplicates BEFORE the per-session one: a single task that
+    // carries two running steps looks like one holder, so `enforceSingleHolder`
+    // has nothing to fix while the turn end would finalize only one of them.
+    for (const task of state.tasks) {
+      if (task.sessionId !== sessionId) continue
+      if (enforceSingleActiveSubtask(task) !== null) changed = true
+    }
     if (enforceSingleHolder(sessionId)) changed = true
     if (reviveStalledSession(sessionId)) changed = true
     if (hasRunningStepInSession(sessionId, '')) continue
@@ -1360,6 +1765,9 @@ function promoteQueuedTasks() {
 
 function promoteQueuedCandidate(task) {
   return (
+    // A parked task is not waiting for its turn; the user took it out of the
+    // rotation on purpose, so the queue repair must leave it alone.
+    task.parked !== true &&
     // A scheduled run may be demoted to pending by add_subtask or by the holder
     // check; this repair is what puts it back, so it must cover scheduled tasks.
     // Re-arming a FINISHED run is prevented elsewhere: a finished run is
@@ -1548,6 +1956,10 @@ function reconcileTurnEnd(sessionId, reasonKind) {
   let changed = false
   for (const task of state.tasks) {
     if (task.sessionId !== sessionId) continue
+    // A task must contribute at most one step. Older state (or a write path that
+    // bypassed the guards) can carry several; keep one and return the rest to
+    // the queue so the turn end cannot finalize one while stranding the others.
+    if (enforceSingleActiveSubtask(task)) changed = true
     const active = task.subtasks.find((sub) => sub.status === 'in_progress')
     if (task.status !== 'in_progress' && active === undefined) continue
     if (normal) {
@@ -2057,21 +2469,89 @@ function applyAction(action, raw) {
             // A migrated record has an empty title because the old ledger kept no
             // payload, so only an explicit mismatch counts there.
             const payloadKnown = replay.title !== ''
+            // Compare the COMPLETE accepted payload. Both sides go through
+            // canonicalCreatePayload, so a retry that differs only in what the
+            // host itself normalises away — a padded title, a string instead of
+            // an object subtask, an empty row, rows beyond the limit — is
+            // recognised as the same request. Signing the raw request while
+            // storing the normalised one made every such legal retry fail as a
+            // conflict, even though the first call had accepted it.
+            const requestedCanonical = canonicalCreatePayload(payload, title)
+            const parsedSignature = parseCreateSignature(replay.signature)
+            // A record written before signatures existed kept no payload. The
+            // task it created is still on disk and IS what that create
+            // produced, so rebuild the stored side from live state. That can
+            // also flag a later edit; it only ever produces a refusal (never a
+            // duplicate and never a silent drop), and a fresh request id
+            // resolves it.
+            const storedCanonical =
+              parsedSignature !== null
+                ? parsedSignature
+                : existing !== undefined
+                  ? {
+                      ...canonicalCreatePayload(
+                        {
+                          notes: existing.notes,
+                          priority: existing.priority,
+                          requiresConfirmation: existing.requiresConfirmation,
+                          subtasks: Array.isArray(existing.subtasks)
+                            ? existing.subtasks.map((sub) => ({
+                                title: sub !== null && typeof sub === 'object' ? sub.title : '',
+                                doneWhen: sub !== null && typeof sub === 'object' ? sub.doneWhen : '',
+                                status: sub !== null && typeof sub === 'object' ? sub.status : '',
+                                evidence: sub !== null && typeof sub === 'object' ? sub.evidence : '',
+                              }))
+                            : [],
+                        },
+                        existing.title,
+                      ),
+                      // The task on disk is what the create PRODUCED, so the
+                      // fields it carries (title, notes, subtasks, priority,
+                      // confirmation) are read back exactly. The three request
+                      // facts below were never stored on the task — they
+                      // describe how the caller asked, not the result — so they
+                      // are UNKNOWN, not empty. Filling in "" made a replay that
+                      // legitimately named an anchor or an explicit status look
+                      // like a changed request.
+                      partial: true,
+                      requestedStatus: null,
+                      afterTaskId: null,
+                      beforeTaskId: null,
+                    }
+                  : null
             const changed =
               payloadKnown &&
-              (replay.title !== title ||
-                (replay.subtaskCount >= 0 && Array.isArray(payload.subtasks)
-                  ? replay.subtaskCount !== payload.subtasks.length
-                  : false))
+              (storedCanonical === null
+                ? replay.title !== title ||
+                  (replay.subtaskCount >= 0 &&
+                    replay.subtaskCount !== requestedCanonical.subtasks.length)
+                : createPayloadsDiffer(storedCanonical, requestedCanonical))
             if (changed) {
-              const differences = []
-              if (replay.title !== title) differences.push(`title "${replay.title}"`)
-              if (replay.subtaskCount >= 0 && Array.isArray(payload.subtasks)) {
-                differences.push(`subtask count (stored ${replay.subtaskCount}, requested ${payload.subtasks.length})`)
+              // Name the real difference. A stored signature lets every changed
+              // field be read out; a legacy record without one can only report the
+              // fields it actually kept, and says so instead of guessing.
+              const differences = describeCreateDifference(storedCanonical, requestedCanonical)
+              if (differences.length === 0) {
+                if (replay.title !== title) {
+                  differences.push(`title (stored ${JSON.stringify(replay.title)}, requested ${JSON.stringify(title)})`)
+                } else if (
+                  replay.subtaskCount >= 0 &&
+                  replay.subtaskCount !== requestedCanonical.subtasks.length
+                ) {
+                  differences.push(
+                    `subtask count (stored ${replay.subtaskCount}, ` +
+                      `requested ${requestedCanonical.subtasks.length})`,
+                  )
+                } else {
+                  differences.push(
+                    'payload (this older record stored only the title and subtask count, ' +
+                      'so the changed field cannot be named)',
+                  )
+                }
               }
               return fail(
                 `The request id ${createRequestId} was already used to create ` +
-                  `"${replay.title}" (${replay.taskId}) with a different ${differences.join(', ')}; ` +
+                  `"${replay.title}" (${replay.taskId}) with a different ${differences.join('; ')}; ` +
                   `the new task "${title}" was NOT created. Retry with a fresh requestId.`,
                 sessionId,
               )
@@ -2079,6 +2559,9 @@ function applyAction(action, raw) {
             if (existing !== undefined) {
               return {
                 ...snap(),
+                // Identify the task this request owns. Without it the client can
+                // only match by title, and two tasks may share a title.
+                createdTaskId: existing.id,
                 message: `Task "${existing.title}" was already created by this request; returning it instead of creating a duplicate.`,
               }
             }
@@ -2086,6 +2569,7 @@ function applyAction(action, raw) {
             // would resurrect work the user deliberately deleted.
             return {
               ...snap(),
+              createdTaskId: '',
               message:
                 `Task "${replay.title || '(deleted)'}" was already created by request ` +
                 `${createRequestId} and has since been deleted; the repeated request did not ` +
@@ -2094,43 +2578,19 @@ function applyAction(action, raw) {
           }
         }
         const createdAt = nowMs()
-        const subtasks = Array.isArray(payload.subtasks)
-          ? payload.subtasks
-              .slice(0, MAX_SUBTASKS)
-              .map((sub) => {
-                const text =
-                  typeof sub === 'string'
-                    ? sub.trim()
-                    : sub !== null && typeof sub === 'object' && typeof sub.title === 'string'
-                      ? sub.title.trim()
-                    : ''
-                if (text === '') return null
-                const doneWhen =
-                  sub !== null && typeof sub === 'object' && typeof sub.doneWhen === 'string'
-                    ? sub.doneWhen.trim()
-                    : ''
-                const subStatus =
-                  sub !== null && typeof sub === 'object' && SUBTASK_STATUSES.includes(sub.status)
-                    ? sub.status
-                    : sub !== null && typeof sub === 'object' && sub.done === true
-                      ? 'completed'
-                      : 'pending'
-                return {
-                  id: newId('sub'),
-                  title: text,
-                  doneWhen,
-                  status: subStatus,
-                  done: subStatus === 'completed',
-                  evidence:
-                    sub !== null && typeof sub === 'object' && typeof sub.evidence === 'string'
-                      ? sub.evidence.trim()
-                      : '',
-                  autoFinalized: false,
-                  updatedAt: createdAt,
-                }
-              })
-              .filter(Boolean)
-          : []
+        // The SAME canonical payload the replay check signs, so a retry of a
+        // valid request can never look like a different one.
+        const canonical = canonicalCreatePayload(payload, title)
+        const subtasks = canonical.subtasks.map((sub) => ({
+          id: newId('sub'),
+          title: sub.title,
+          doneWhen: sub.doneWhen,
+          status: sub.status,
+          done: sub.status === 'completed',
+          evidence: sub.evidence,
+          autoFinalized: false,
+          updatedAt: createdAt,
+        }))
         const next = {
           id: newId('task'),
           sessionId: sessionId === '' ? null : sessionId,
@@ -2141,8 +2601,8 @@ function applyAction(action, raw) {
           history: [],
           reviewRequired: false,
           title,
-          notes: typeof payload.notes === 'string' ? payload.notes : '',
-          priority: PRIORITIES.includes(payload.priority) ? payload.priority : 'medium',
+          notes: canonical.notes,
+          priority: canonical.priority,
           // An explicit `pending` is honoured: it is how a caller queues a plan
           // behind work that already holds this session's current step.
           // `promoteQueuedTasks` is what guarantees the queue never loses its
@@ -2159,14 +2619,14 @@ function applyAction(action, raw) {
           // auto-finalized into needs_review. The request is honoured as "start
           // as soon as the queue reaches you" instead of being rejected.
           status: (() => {
-            const requested = STATUSES.includes(payload.status) ? payload.status : ''
+            const requested = canonical.requestedStatus
             const queued = sessionId !== '' && hasRunningStepInSession(sessionId, '')
             if (requested === 'in_progress' && queued) return 'pending'
             if (requested !== '') return requested
             if (subtasks.length === 0) return 'pending'
             return queued ? 'pending' : 'in_progress'
           })(),
-          requiresConfirmation: payload.requiresConfirmation === true,
+          requiresConfirmation: canonical.requiresConfirmation,
           confirmation: null,
           planRevision: 1,
           lastSelfCheckAt: null,
@@ -2177,6 +2637,9 @@ function applyAction(action, raw) {
           createdAt,
           updatedAt: createdAt,
         }
+        // A caller may hand in a whole plan at once, including several rows it
+        // pre-marked as running. Only one can be the current step.
+        enforceSingleActiveSubtask(next)
         applyDerivedStatus(next)
         ensureActiveSubtask(next)
         // A task-level insert can land before or after an existing task of the
@@ -2201,6 +2664,9 @@ function applyAction(action, raw) {
           recordCreateKey(sessionId, createRequestId, {
             title: next.title,
             subtaskCount: subtasks.length,
+            // The full accepted payload, so a replay can be compared on everything
+            // the caller actually asked for, not just the title and a count.
+            signature: createPayloadSignature(canonical),
             taskId: next.id,
             outcome: 'created',
             at: nowMs(),
@@ -2211,6 +2677,11 @@ function applyAction(action, raw) {
         const missingDoneWhen = subtasks.filter((sub) => sub.doneWhen === '').length
         return {
           ...snap(),
+          // The definitive identity of what this call created. The client must use
+          // this instead of matching the response list by title: a session may
+          // hold several tasks with the same title, and picking the first one
+          // attached the new subtask form to an older task.
+          createdTaskId: next.id,
           message:
             `Created task "${next.title}".` +
             (missingDoneWhen > 0
@@ -2479,6 +2950,20 @@ function applyAction(action, raw) {
         if (nextTitle === undefined && nextDoneWhen === undefined && nextEvidence === undefined) {
           throw new Error('edit_subtask needs at least one of title, doneWhen, or evidence.')
         }
+        // Changing the acceptance criterion of finished work reopens it (see
+        // below), so a refused reopen must be caught BEFORE any field changes.
+        // Doing it afterwards left the new criterion attached to the old
+        // completion and had already invalidated the stored user decision.
+        const willReopen =
+          nextDoneWhen !== undefined &&
+          nextDoneWhen !== sub.doneWhen &&
+          sub.status === 'completed'
+        if (willReopen) {
+          const conflict = activeSubtaskConflict(target, sub)
+          if (conflict !== null) return fail(conflict, sessionId)
+          const holderConflict = stepHolderConflict(target)
+          if (holderConflict !== null) return fail(holderConflict, sessionId)
+        }
         const changed = []
         if (nextTitle !== undefined && nextTitle !== sub.title) {
           sub.title = nextTitle
@@ -2634,6 +3119,23 @@ function applyAction(action, raw) {
             sessionId,
           )
         }
+        // The task-level guard above only covers a QUEUED task. Starting a
+        // second row inside a task that already runs one leaves two steps
+        // active; the turn-end reconciler then finalizes one and strands the
+        // other. Reject and say which step is running.
+        if (status === 'in_progress') {
+          const conflict = activeSubtaskConflict(target, sub)
+          if (conflict !== null) return fail(conflict, sessionId)
+          // Also covers a COMPLETED task being restarted: the queue guard above
+          // only looked at `pending`, so this path wrote `in_progress`, and
+          // ensureActiveSubtask demoted the task again - the tool reported a
+          // start that never happened and the completion was already gone.
+          const holderConflict = stepHolderConflict(
+            target,
+            `The subtask "${sub.title}" was left unchanged.`,
+          )
+          if (holderConflict !== null) return fail(holderConflict, sessionId)
+        }
         sub.status = status
         sub.done = status === 'completed'
         sub.evidence = status === 'completed' ? evidence : status === 'pending' ? '' : sub.evidence
@@ -2709,6 +3211,46 @@ function applyAction(action, raw) {
               checkpointText(target),
           }
         }
+        // A checkpoint belongs to the step that is actually running. Recording it
+        // on a queued row moved the task into `in_progress` on paper while
+        // `enforceSingleHolder` demoted it again on the next read, so the tool
+        // answered "recorded" about a subtask that stayed pending. Both guards
+        // run before any field changes for that reason.
+        // A finished task is not "queued behind" anyone: reporting it that way sent
+        // the caller looking for a queue position that does not exist. There is
+        // also nothing running to record a checkpoint on, so say that instead of
+        // silently reopening finished work through a status write.
+        if (target.status === 'completed') {
+          return fail(
+            `"${target.title}" is already completed, so there is no running step to ` +
+              'record a checkpoint on. To reopen it deliberately, use set_subtask_status ' +
+              'with status "in_progress" (it rechecks the session\'s current step first), ' +
+              'or create a new task for the follow-up work.',
+            sessionId,
+          )
+        }
+        // A QUEUED task is best described by its queue position: that is what the
+        // caller needs to reason about, and it says plainly that nothing was
+        // recorded. Every other status is a start/resume and is described by the
+        // task that holds the step.
+        const holder = sessionStepHolder(target.sessionId, target.id)
+        if (holder !== undefined) {
+          if (target.status === 'pending' && activeSubtask(target) === undefined) {
+            return fail(
+              `"${target.title}" is queued behind "${holder.title}" and has no active ` +
+                'subtask, so this checkpoint was not recorded. Start this task first, or check ' +
+                'the task that is actually running.',
+              sessionId,
+            )
+          }
+          const holderConflict = stepHolderConflict(
+            target,
+            `"${sub.title}" was not started and no checkpoint was recorded.`,
+          )
+          if (holderConflict !== null) return fail(holderConflict, sessionId)
+        }
+        const subConflict = activeSubtaskConflict(target, sub)
+        if (subConflict !== null) return fail(subConflict, sessionId)
         sub.status = 'in_progress'
         sub.done = false
         if (evidence !== '') sub.evidence = evidence
@@ -2832,7 +3374,30 @@ function applyAction(action, raw) {
           )
         }
         target.status = status
+        // `pending` from set_status means "parked by the user", not "queued": the
+        // queue repair would otherwise promote it straight back on the next read
+        // and the user could never take a task out of the rotation. Any other
+        // transition clears the mark, because starting or finishing a task is an
+        // explicit request to take part again.
+        target.parked = status === 'pending'
         if (status === 'in_progress') ensureActiveSubtask(target)
+        // Parking a task as `pending` must also release the step: keeping its
+        // subtask `in_progress` left `sessionStepHolder` pointing at a step nobody
+        // was working on, so every queued task starved behind it.
+        //
+        // `needs_review` is deliberately NOT released. It is a review debt, not a
+        // pause: auto-continue is expected to steer it onward, and a task without
+        // an active subtask is not a continuation target - releasing there stopped
+        // the turn on work the user still owed.
+        if (status === 'pending') {
+          const parked = activeSubtask(target)
+          if (parked !== undefined) {
+            parked.status = 'pending'
+            parked.done = false
+            parked.autoFinalized = false
+            parked.updatedAt = nowMs()
+          }
+        }
         target.updatedAt = nowMs()
         saveState()
         return { ...snap(), message: `Set task "${target.title}" to ${status}.` + checkpointText(target) }

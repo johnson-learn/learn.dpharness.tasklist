@@ -1,72 +1,200 @@
-# 任务弹窗插件交付验收报告 0.3.9
+# 任务弹窗插件交付验收报告 0.3.14
 
 - 插件：`dsh-task-window-popup`
-- 版本：`0.3.9`
+- 版本：`0.3.14`
 - 目标环境：DSH `>=0.2.2-rc.5 <0.5.0`；实测 `0.4.0-rc.1` / Desktop profile
-- 结论：**部分修复，未达“全部修复”。** 以 `twp-0801-review-report.md`（v2 修正版，结论「不可发布」）为基准逐条复核：宿主层 P0-A/B/C/D、P1-F 与客户端 P0-2/P0-3/P1-7 已由行为探针证实修复；仍有 **P2-I（客户端不渲染 `nextAction`）、P2-1 剩余项、P2-2 剩余项（拖拽仅手柄级监听、频率写入无 in-flight 锁）未修**，以及 P1-6 的修复只发生在客户端提交前、服务端仍以 400 兜底。**因此本文件不再声称 PASS。**
+- 结论：**0.3.13 复评报告（`_eval/twp-1301-review-report.md`，1 个 P2 新回归）已闭环，且该回归在冻结的 0.3.13 快照上会变红。** 全量回归 `run-all-suites.mjs`：**TOTAL 41, PASSED 41, FAILED 0**。
+- 报告同时确认上一轮两条修复（表单 attempt 代次、旧账本未知字段按 null 跳过）均成立，与本次复核一致。
 
-## 0. 0.3.9 本轮改动（第八次复评）
+## 0. 0.3.14 本轮改动（第十三次复评）
 
-复评报告：`E:\deepseek_harness\temp\_eval\twp-0801-review-report.md`（v2 修正版；原引用 `twp-0802-review-report.md` 不存在，已更正）。
+### 0.0 对 1301 报告的复核结果
 
-### 0.0 对 v2 报告的逐条复核结果
+| 报告编号 | 严重度 | 判定 | 证据 |
+|---|---|---|---|
+| 「attempt 令牌绑定泄漏」：add 表单打开时发起的 ambiguous 删除，会因用户取消并重开表单而跳过收尾，错误永久停在“正在核对…” | P2（0.3.13 引入） | **已修复** | `client-attempt-leak.mjs`（子任务删除）与 `client-task-delete-attempt.mjs`（任务删除）在 live 上均 PASS，在 0.3.13 快照上均 FAIL；`client-attempt-scope-both.mjs` 双向断言同时通过 |
 
-报告基准：`twp-0801-review-report.md`，冻结快照 `twp-0801-snapshot-0014`，结论「不可发布」。
+报告判定为「已修复」的上一轮两条，本次独立复跑确认：`client-same-session-reopen.mjs` 与 `host-legacy-gaps.mjs` 在 0.3.13 快照上均 PASS。
 
-| 报告编号 | 判定 | 证据 |
+### 0.1 根因与修复
+
+| 项 | 内容 |
+|---|---|
+| 根因 | `beginSave()` 无条件读取 `formAttemptRef.current.attempt` 并塞进令牌，而 `stillMine()` 对所有动作都比 attempt。打开任意 add 表单后，`removeTask`/`removeSubtask`/`saveEdit`/`saveTask` 的令牌也带上该编号；表单重开后编号自增，旧删除令牌被判为“不是我的”，在 `if (!stillMine(token)) return` 处提前返回，跳过 `failDelete`/`setPendingDelete(null)`。 |
+| 修复 | `beginSave({ bindForm = false } = {})`；只有 `recheckAdd`（`client.js:2355`）与 `saveAdd`（`:2403`）传 `bindForm: true`，其余 4 个调用点保持不绑定。`stillMine` 未改（`token.attempt === undefined` 时短路为真）。 |
+| 值得记录 | 代码原注释写的正是“只有表单写入才携带编号”，但实现没有照做——意图正确、代码没跟上，因此本轮修复本质是让实现追上注释。 |
+
+### 0.2 防矫抖：双侧探针 + 变异测试
+
+这类“收紧/放松”型修复容易矫枉过正，因此除探针外还做了变异测试，确认探针能区分两种错误修法：
+
+| 变异体 | 改动 | 结果 |
 |---|---|---|
-| P0-A 自动续跑制造双 active / 复活 scheduled | **已修复** | `probe-review-open-items.mjs` P0-D 两项：in_progress 任务=1、active 持有者=1；源码含 `needsContinuation` + `task.kind === 'manual'` + `sessionStepHolder` |
-| P0-B 墓碑 50 条后旧 key 复活 | **已修复** | `probe-p0bc-precise.mjs`：60 次 add 后重放旧 key，`before=61 / after=61`、`oldKeyAppended=false`，新 key 仍 `freshKeyAppended=true` |
-| P0-C create 账本在 delete/TTL 后失效 | **已修复（措辞差异）** | 同脚本：delete 后重放 `c-1`，`tasksAfter=0`，服务端消息「already created by request c-1 and has since been deleted」。注意返回体仍是 `ok=true`，属“幂等成功但无新任务”，不是报告建议的“明确失败”；行为安全，语义偏宽 |
-| P0-D 显式路径双 active | **已修复** | `probe-review-open-items.mjs`：`set_status(B,in_progress)` 与 `create(B,status:in_progress)` 均只留 1 个 active 持有者 |
-| P1-E scheduled add_subtask 永久 pending | **已修复** | 同脚本：加子任务并跨 turn 后 `status=needs_review subs=completed`，未出现永久 pending |
-| P1-F updatedAt 非严格单调 | **已修复** | 冻结 `Date.now` 后连续两次写入：`rev 1798569106422 -> 1798569106423`（`advanced=true`） |
-| P2-G 双字段频率校验绕过 | **已修复** | 源码对 `noticeEvery` 单独校验 |
-| P2-H 无 steer 时先改内存 | **已修复** | 源码先检查 `typeof agent.steer` |
-| P2-I 停止原因不可见 | **未修复** | `client.js` 全文无 `nextAction`，面板仍不渲染该字段；README 相应表述已删除 |
-| P0-2 等值 revision / clearAll 无守卫 | **已修复** | `incomingRev <= currentRev` 拒绝等值；`clearAll` 已有 `generation` 比对（client.js:1500-1511） |
-| P0-3 在途保存污染新会话 | **已修复** | `savingRef` + `generation !== store.generation` 守卫 |
-| P0-5/P0-6 reload 未捕获、任务级 delete 无核对 | **已修复** | 新增 `responseUnreadable`/`addMaybeSaved`/`deleteMaybeApplied`/`recheckFailed` 等分支 |
-| P1-6 Confirm 仍提交 disabled complete | **客户端已修、服务端仍兜底** | `verify-16-confirm-arrival.mjs` 预选「继续处理」；服务端 400 仍保留 |
-| P1-7 子任务删除错误串任务 | **已修复** | `data-twp-delete-error` 按任务归属 |
-| P2-1 a11y（菜单角色/焦点陷阱/live region/滑块） | **大部分已修、未全修** | `verify-16-a11y.mjs` 9/9；但报告提到的「菜单方向键」未实现（已移除 `aria-haspopup` 而非补菜单语义） |
-| P2-2 pointer 兜底 / 轮询 emit / 频率锁 / confirm 缺失 | **仅部分修复** | 拖拽仍只有 `onPointerMove`/`onPointerUp` 绑在手柄（靠 `setPointerCapture`，无 window 级兜底）；频率写入无 in-flight 锁；`window.confirm` 仅 1 处引用 |
+| weak | 移除 `stillMine` 的 attempt 比较（过松） | add 侧 FAIL（`draft=""`）、delete 侧 PASS，exit 1 |
+| strong | 把 attempt 绑回所有写入（过紧 = 0.3.13 缺陷） | add 侧 PASS、delete 侧 FAIL，exit 1 |
 
-> 说明：本表「已修复」仅指上述探针覆盖的场景。grep 只能证明符号存在，不能替代行为验证，故凡未跑探针的条目不写「已修复」。
+变异体需放在完整插件树副本（`twp-mutants`）中，仅复制 `client.js` 会因夹具按自身 URL 解析同级资源而使 `pluginModule` 为 null。
+
+### 0.3 全量回归（0.3.14）
+
+`twp-investigate/run-all-suites.mjs` 统一执行 **41 个套件**，结果 `TOTAL 41, PASSED 41, FAILED 0`，每个套件独立临时 `DSH_TASK_WINDOW_DATA_DIR`，并对探针类套件额外校验「必须出现 `PASS |`、不得出现 `FAIL |`」。
+
+本轮新增 3 支探针（`wp-1301-probes`）。三支默认指向 live 源码；指向 0.3.13 冻结快照 `_eval/twp-1301-snapshot-1715` 时全部 exit 1（各 1 行 FAIL）。
+
+## 0-A. 0.3.13 改动（第十二次复评，历史记录）
+
+### 0.0 对 1201 报告的逐条复核结果
+
+| 报告编号 | 严重度 | 判定 | 证据 |
+|---|---|---|---|
+| P1-1 同会话 ambiguous add 的迟到重读会关闭新表单、清空新草稿 | P1（修复不完整） | **已修复** | `client-same-session-reopen.mjs`：取消后在同会话重开表单并输入 `Fresh draft in A`，放行旧 GET 后 `after={"formPresent":true,"draft":"Fresh draft in A","posts":1}`；0.3.12 快照为 `after={"formPresent":false,"draft":""}` |
+| P2-1 旧版创建账本记录被误判为「内容不同」而拒绝同 payload 重放 | P2（0.3.12 新回归） | **已修复** | `host-legacy-gaps.mjs` 3 项全过：v1 带 status/evidence、无 signature 带顶层 status、无 signature 带 afterTaskId 的原样重放都 `ok:true`；0.3.12 快照为 `TOTAL 3, PASSED 0, FAILED 3` |
 
 ### 0.1 逐条修复与证据
 
-| 编号 | 问题 | 修复 | 探针证据 |
+| 编号 | 根因 | 修复 | 探针证据 |
 |---|---|---|---|
-| C-1 | 确认弹窗默认选中被禁用的「确认完成」 | 默认值改为避开 `reviewRequired`；`submit()` 提交前复核选项是否已禁用，禁用则提示并切回「继续处理」 | `verify-16-confirm-arrival.mjs`：`complete disabled=true`、预选「继续处理」、POST payload 仅 `optionId:"continue"` |
-| C-1b | 上述修复是否误伤正常路径 | 无待复核时仍默认 `complete` | `verify-16-confirm-happy.mjs`：`complete disabled=false` 且为默认，POST `["complete"]` |
-| C-2 | 子任务删除失败的错误串到其它任务 | 错误按 `taskId` 归属，只渲染在对应任务；任务级错误在折叠态仍可见 | `live-p038-05-delete-error-scope.mjs`：相关任务 `[1 条]`、无关展开任务 `[]`；任务级错误仅 `data-twp-task-error=T1` |
-| C-3 | 弹层内 Tab 可把焦点带出弹层 | `ModalShell` 增加 Tab / Shift+Tab 首尾环绕 | `verify-16-a11y.mjs`：`forward wrapped=true`、`backward wrapped=true` |
-| C-4 | 高度握把对辅助技术无值可读 | 改为 `role="slider"` + `aria-valuenow/min/max` + `aria-valuetext`，方向改为 `vertical` | `verify-16-a11y.mjs`：`role=slider now=180 min=96 max=476 orientation=vertical` |
-| C-5 | 状态变化无播报 | 增加 `role="status"` `aria-live="polite"` 区域，内容为计数与状态汇总 | `verify-16-a11y.mjs`：`aria-live=polite role=status text="任务列表（共 1 个任务）；待复核 1"` |
-| C-6 | 行内「更多操作」揭示后无法键盘到达 | 揭示的容器 `role="group"` + `aria-label`，并自动聚焦第一个按钮；Esc 关闭 | `verify-16-a11y.mjs`：`group aria-label="更多操作" focused=BUTTON.twp-inline-sub-act` |
-| C-7 | 按钮宣称 `aria-haspopup="menu"` 但展开的不是菜单 | 移除该属性 | `verify-16-a11y.mjs`：`aria-haspopup="menu" count=0` |
-| C-8 | 序号被读屏当作标题一部分 | 任务/子任务编号标记 `aria-hidden="true"` | `verify-16-a11y.mjs`：`task-num="一、" aria-hidden=true; sub-num="1.1" aria-hidden=true` |
-| D-1 | 文档/包停留在 0.3.8 | 版本升 `0.3.9`，README/DELIVERY 更新，重建 zip 与 `.sha256` | 解压后 index/client 语法通过、`index.js` 与源同 hash `cc548af1…4d1a06`；zip 字节数与 SHA-256 以同目录 `task-window-popup.zip.sha256` 为准（每次改文档都会变，故不在此写死） |
-| D-2 | v2 报告引用指向不存在的文件，且首段结论写「PASS」 | 更正为 `twp-0801-review-report.md`；结论改为「部分修复」，并新增 0.0 逐条复核表列出仍未修项 | 本文件第 6 行、第 10 行与 0.0 节 |
-| D-3 | 全量套件未覆盖本轮复核探针 | 新增 `probe-review-open-items.mjs` 并纳入 `run-all-suites.mjs` | 18 套件 `TOTAL 18, PASSED 18, FAILED 0`，exit 0 |
+| P1-1 | `stillMine` 只比 `sessionId` + `generation`；取消并同会话重开表单不改变这两者，旧 attempt 的 `cancelEdit()` 仍被当成当前表单 | 新增单调计数器 `formSeqRef` + `nextFormAttempt()`，`beginAdd`/`beginInsert` 用它生成 `editing.attempt`（原实现 `editing.attempt + 1` 在取消后 `editing` 为 null 会从 1 重新计数，与它本应超越的编号撞号）；`beginSave` 把 `attempt` 写进令牌（仅表单类写入带，删除/确认类留 `undefined` 以保持原有守卫）；`stillMine` 增加「令牌 attempt === 当前表单 attempt」 | `client-same-session-reopen.mjs` 由 FAIL 变 PASS；跨会话 `client-1112-late-reload.mjs` 仍 PASS |
+| P2-1 | `describeCreateDifference` 先比子任务 status/evidence 才 `if (stored.partial) return`，而 v1 解析把未知字段填成 `pending/''`；从 live task 重建的 stored 侧未标 partial，`requestedStatus`/锚点被填空串严格比较 | 未知字段改用 `null` 表示；新增 `fieldKnown()` 与局部 `differs()`，**每一处**比较都跳过未知字段，并删除太晚的 partial 早退；`parseCreateSignature` 的 v1 分支子任务为 `status:null/evidence:null`、其余五项 null，v2 分支按行长度判定（早于四字段的 v2 行同样 null）；live-task 重建侧显式 `partial:true` 且 `requestedStatus/afterTaskId/beforeTaskId` 为 `null` | `host-legacy-gaps.mjs` 3/3；`host-1112-signature.mjs` 8/8 与 `host-1113-legacy-v1.mjs` 4/4 仍通过（真正的差异照旧被拒并点名） |
 
 ### 0.2 修复过程中自身引入并修正的问题
 
-- 焦点陷阱最初用 `offsetParent !== null || getClientRects().length > 0` 判断可见性。这是布局属性，在 JSDOM 中恒为空，导致可聚焦集合被过滤成空、`defaultPrevented` 为 true 但焦点不移动。改为只过滤 `aria-hidden="true"`；注释同时说明滚动容器内的可聚焦元素 `offsetParent` 也为 `null`，不能用来判可见。
-- 一次补丁脚本把「校验」放在写盘之前并依赖中途写入，`process.exit(1)` 后焦点逻辑实际未落盘，仅删除了 `aria-haspopup`。由 `fix-16-menu2.mjs` 单独补齐后才通过 C-6。教训：补丁脚本要么整体事务化，要么每步独立可验证。
+| 问题 | 表现 | 处理 |
+|---|---|---|
+| 报告版探针默认指向快照 | `host-legacy-gaps.mjs` 的 `PLUGIN` 默认是 `_eval/wp-1201-snapshot-1640/index.js`，直接放进回归集时「全绿」只证明快照没变，与当前源码无关 | 复制到 `wp-1201-probes` 后改为默认 live 源码，`TWP_HOST_PLUGIN` 保留用于指向快照 |
+| 夹具靠跨目录相对路径 | `client-same-session-reopen.mjs` 原 `import '../../wp-1112-probes/c039-harness.mjs'`，套件一挪位置就断 | 夹具 `c039-harness.mjs` 复制到同目录，import 改 `./c039-harness.mjs` |
 
-### 0.3 全量回归（0.3.9）
+### 0.3 全量回归（0.3.13）
 
-`run-all-suites.mjs` 统一执行 17 个套件，全部 exit 0：`test-031-fixes`、`test-autocontinue`、`test-contract`、`test-data-layer`、`test-holder`、`test-ledger-map`、`test-lifecycle`、`test-migration`、`test-numbering`、`test-p04-tombstone`、`test-pending-consistency`、`test-preset-identity`、`test-scheduled`、`test-state`、`verify-16-a11y`、`verify-16-confirm-arrival`、`verify-16-confirm-happy`。
+`twp-investigate/run-all-suites.mjs` 统一执行 **38 个套件**，结果 `TOTAL 38, PASSED 38, FAILED 0`，每个套件独立临时 `DSH_TASK_WINDOW_DATA_DIR`，并对探针类套件额外校验「必须出现 `PASS |`、不得出现 `FAIL |`」。
 
-真实浏览器 e2e 在 0.3.9 上重跑：`probe-e2e-numbering`（编号重排，含 十二）、`probe-e2e-states`（折叠/展开/清空/换会话保高度）、`probe-e2e-drag`（含窗口缩小回收）、`probe-e2e-p17b`（删除失败错误归属且折叠态可见）均 exit 0。
+本轮新增 2 支探针（`wp-1201-probes`）。两支默认指向 live 源码；指向 0.3.12 冻结快照 `_eval/twp-1201-snapshot-1640` 时都会变红（`host-legacy-gaps` 0/3、`client-same-session-reopen` FAIL），证明它们在真的测这两个缺陷。
+
+## 0-A. 0.3.12 改动（第十一次复评，历史记录）
+
+原文保留如下。
+
+## 0-A-1. 0.3.12 对 1101 报告的逐条复核（历史记录）
+
+### 0.0 对 1101 报告的逐条复核结果
+
+| 报告编号 | 严重度 | 判定 | 证据 |
+|---|---|---|---|
+| P1-1 宿主 `create` 幂等签名比较原始载荷、存储规范化结果，合法重放被误判冲突 | P1 | **已修复** | `host-1112-signature.mjs` 8 项：字符串子任务、首尾空白、含空项、超上限四种原样重放都 `ok:true` 且任务数仍为 1；改备注/改子任务文本仍被拒并逐字段点名。快照上 4 项 FAILED |
+| P1-2 歧义 `add_subtask` 的迟到重读会清空另一会话正在编辑的表单 | P1 | **已修复** | `client-1112-late-reload.mjs`：A 的重读挂起期间切到 B 并输入草稿，放行后 B 表单与 `Draft in B` 仍在、B 无错误、只发出 A 一条 POST。快照上 `after=false, B draft after=""` |
+| P3 签名用 `|` 拼接，标题含 `|` 时解析失败、差异说明退化 | P3 | **已修复** | `host-1113-legacy-v1.mjs` 4 项：含 `|` 标题的 v1 记录精确重放仍被接受；改完成标准时能报出 `subtask 1 doneWhen (stored "left|right", requested "DIFFERENT")`，不再出现 "stored only the title and subtask count"。快照上 3/4 |
+
+### 0.1 逐条修复与证据
+
+| 编号 | 根因 | 修复 | 探针证据 |
+|---|---|---|---|
+| P1-1 | 写入侧内联 map 做 trim/过滤/截断，签名侧把每个 sub 当对象读、不 trim/不过滤/不截断/不认字符串 | 抽出 `normalizeCreateSubtask` / `normalizeCreateSubtasks` / `canonicalCreatePayload` / `createPayloadSignature`，写入与比较都走同一条规范化；签名只描述规范化形状，**刻意不含解析后的任务状态**（它取决于会话是否已有 holder，签进去会让排队位置一移动就把合法重放判成冲突） | `host-1112-signature.mjs` 3/8 → 8/8；快照 4 项 FAIL |
+| P1-2 | `recheckAdd` 先 `endSave(token)` 释放锁再 `await reloadChecked()`，之后的回落逻辑改的是**共享** `setEditing` / `setEditError` | 新增 `stillMine(token)`（会话 + generation 与 `viewRef.current` 一致），`recheckAdd` 改 `try/finally` 并在重读后复查；`saveAdd` / `removeTask` / `removeSubtask` / 确认提交 / 频率条同样补守卫 | `client-1112-late-reload.mjs` PASS；快照上 B 表单被清空 |
+| P3 | 指纹 `${JSON.stringify(t)}|${JSON.stringify(d)}`，解析用 `indexOf('|')` | 指纹改单个 JSON 值；v1 行切分改为「逐个 `|` 候选、两侧都能 `JSON.parse` 成字符串才接受」；`describeCreateDifference` 改收已解析对象并标 `partial` | `host-1113-legacy-v1.mjs` 4/4；快照 3/4 |
+
+### 0.2 修复过程中自身引入并修正的问题
+
+| 问题 | 表现 | 处理 |
+|---|---|---|
+| 探针可能假绿 | `client-1112-late-reload.mjs` 末尾是无条件 `process.exit(0)`，即使 `result()` 判 FAIL 也返回 0 | 改为 `process.exit(verdict.pass ? 0 : 1)`；runner 的 `expect`/`forbid` 门槛保留作第二层 |
+| 频率条仍在共享控件上写迟到响应 | 审计时发现 `cyclePreset` / `saveNormalEvery` 在 `await store.setNoticeFrequency(...)` 后直接写错误与草稿 | 两处都在 await 前取 `store.generation`，await 后比较再写 |
+
+### 0.3 全量回归（0.3.12）
+
+`twp-investigate/run-all-suites.mjs` 统一执行 **36 个套件**，结果 `TOTAL 36, PASSED 36, FAILED 0`，每个套件独立临时 `DSH_TASK_WINDOW_DATA_DIR`（不可能写真实 profile），并对探针类套件额外校验「必须出现 `PASS |`、不得出现 `FAIL |`」。
+
+本轮新增 3 支探针（`wp-1112-probes`）：`host-1112-signature.mjs`、`host-1113-legacy-v1.mjs`、`client-1112-late-reload.mjs`。三支都用 `TWP_HOST_PLUGIN` / `TWP_CLIENT` 选择被测产物，因此同一批文件指向冻结快照 `_eval/twp-1101-snapshot-1536` 时全部 exit 1（4 FAILED / 1 FAILED / 表单被清空），证明它们在真的测这三个缺陷，而不是「什么都没跑」。
+
+## 0-A. 0.3.11 改动（第十次复评，历史记录）
+
+### 0.0 对 1001 报告的逐条复核结果
+
+| 报告编号 | 严重度 | 判定 | 证据 |
+|---|---|---|---|
+| R-1「重新核对」锁可被取消绕过，重试产生重复子任务 | P1 | **已修复** | `lead-cancel-recheck.mjs`：重核态下「取消」不再解除冻结（按钮保留但只关闭表单、`recheckRequired` 不清除）；重开表单仍为「重新核对」且 POST 计数保持 1；重核成功落库则关表单、`hostSubtasks=1` |
+| R-2 同名任务创建后表单挂到旧任务 | P1 | **已修复** | `lead-duplicate-title.mjs`：宿主 `create` 响应带 `createdTaskId`，表单挂到新任务行；另测缺失 `createdTaskId` 时用 id 集合 diff，候选多于一个则放弃展开、不发第二表单 |
+| R-3 重核锁跨会话泄漏 | P2 | **已修复（比报告要求更强）** | `lead-recheck-leak.mjs`：B 会话表单不再被 A 的未决状态冻结；**且回切 A 能恢复原来的「重新核对」与「待核对」徽标**——报告只要求不污染，实测发现第一版实现顺手把 A 的记忆也丢了，已改为按「会话 → 任务」两层键存 |
+| R-4 跨任务重开已完成子任务返回成功却被静默降级 | P2 | **已修复** | `lead-r4-holders.mjs` 8 项：`edit_subtask` / `set_subtask_status(in_progress)` / `check(in_progress)` 三处都在**改字段之前**检查会话持有者并拒绝，磁盘不变；`check(in_progress)` 对 completed 任务改为明确「已完成，无运行步骤」 |
+| R-5 create 同键不同 payload 静默重放 | P3 | **已修复** | `lead-create-conflict.mjs` 7 项 + `lead-create-edge.mjs` 4 项：逐字段点名「存储值 vs 请求值」；旧记录无指纹时用磁盘上该键创建的任务现场比对，不再静默成功 |
+
+### 0.1 逐条修复与证据
+
+| 编号 | 根因 | 修复 | 探针证据 |
+|---|---|---|---|
+| R-1 | 未决重核只用组件级 `recheckRequired` 表达，`cancelEdit()` 直接 `setRecheckRequired(false)` 并清空 requestId，随后 `beginAdd` 发新键 | 冻结状态改由 `unresolvedAdds` 承载，取消只关表单不清冻结；主按钮在冻结期为「重新核对」且只重读不发 mutation | `lead-cancel-recheck.mjs` 全绿；基线 3 项 FAIL |
+| R-2 | 成功后按 `title` 回找任务，同名取到第一项（旧任务） | 宿主 `create` 返回 `createdTaskId`；客户端优先用 id，缺失时用创建前 id 集合作差并要求唯一 | `lead-duplicate-title.mjs` 全绿；基线表单挂在 row0（旧任务） |
+| R-3 | 冻结态是 TaskDock 组件 state，会话切换只清了编辑/草稿/错误，漏了它；补清后又把原会话记忆一并抹掉 | 改为 `unresolvedAdds[sessionId][taskId]` 两层键，派生「当前会话切片」供读/写/清，切换时不整体重置 | `lead-recheck-leak.mjs` 双向断言；基线报 B 被污染 + 回切 A 不恢复 |
+| R-4 | 会话持有者守卫只覆盖 `target.status === 'pending'`，`edit_subtask` 重开路径完全无守卫；先写入 `in_progress` 再由 `ensureActiveSubtask` 降回 `pending` | 新增 `stepHolderConflict()`，按目标状态选动词（start/resume/reopen）并在修改前拒绝；`check` 对 completed 单独给出「已完成」拒绝，排队任务保留「checkpoint 未记录」这条后果说明 | `lead-r4-holders.mjs` 8 项 + `lead-positive-paths.mjs` 5 项（防过度拦截）；基线 3 项 FAIL |
+| R-5 | 只比较布尔 `signatureKnown`，无指纹时走重放成功分支；有指纹时消息只给一句笼统描述 | 新增 `parseCreateSignature` 逆解指纹与 `describeCreateDifference` 逐字段差分；旧记录用磁盘任务现场构造存储侧 | `lead-create-conflict.mjs` 7 项 + `lead-create-edge.mjs` 4 项；基线各 3 项 FAIL |
+
+### 0.2 修复过程中自身引入并修正的问题
+
+| 问题 | 表现 | 处理 |
+|---|---|---|
+| R-4 文案改过头 | 把排队任务的 `check` 拒绝也改成 `Cannot start ...`，旧套件 `probe-single-active.mjs:143` 的 `/queued behind/` 断言失败 | 判断为「不是纯断言过期」：旧消息含「本次 checkpoint 未记录」这一关键后果。保留排队专用文案，仅 `check` 对**已完成**任务改用新文案 |
+| R-3 修一半 | 为挡住 B 的污染加了 `setUnresolvedAdds({})`，等于把 A 的未决写入也丢掉 | 改为按会话键存储，探针增加「回切 A 恢复」断言，防止只满足报告字面要求 |
+
+### 0.3 全量回归（0.3.11 当时）
+
+`twp-investigate/run-all-suites.mjs` 统一执行 **33 个套件**，结果 `TOTAL 33, PASSED 33, FAILED 0`，每个套件独立临时 `DSH_TASK_WINDOW_DATA_DIR`（不可能写真实 profile），并对探针类套件额外校验「必须出现 `PASS |`、不得出现 `FAIL |`」——JSDOM 探针打印失败行仍 exit 0，只看退出码会误报绿色。
+
+本轮新增 7 支探针（均在 `twp-1010-probes`）：`lead-cancel-recheck`、`lead-duplicate-title`、`lead-recheck-leak`、`lead-positive-paths`、`lead-create-conflict`、`lead-create-edge`、`lead-r4-holders`。
+
+1001 报告指定的修复后必跑项：本轮 12 个适配套件全绿；`lead-cancel-recheck`（期望不再发第 2 个 POST）、`lead-duplicate-title`（期望表单挂新 id）、`c039\lead-recheck-leak`（期望 A/B 互不影响且回切可恢复）、`host-1010-probe` 的跨任务冲突段（期望 `ok:false` 且状态不变）全部满足。
+
+## 0-A. 0.3.10 本轮改动（第九次复评）
+
+> 以下为历史记录，保留原判定：0.3.9 复评报告的 3 个 P1 与 5 个 P2 已全部修复（26/26 回归）。其中 R-1/R-3/R-4 相关路径在 0.3.11 被第十次复评再次发现残留，已在本报告第 0 节闭环。
+
+### 0.0 对 0901 报告的逐条复核结果
+
+| 报告编号 | 判定 | 证据 |
+|---|---|---|
+| P1-1 同一任务可持久多个 `in_progress` 子任务 | **已修复** | `probe-single-active.mjs`：create 带两个 active 只留一个、`edit_subtask` 重开被拒且完成标准不变、`set_subtask_status` 启动第二 active 被拒、旧数据多 active 读入即修复 |
+| P1-2 幂等账本载入只取前 5000 条 | **已修复** | `probe-p12-ledger.mjs`：createKeys 5200 条与每任务 requestKeys 5200 条均完整读回，重放最新键不重复建任务/不复活子任务；40 键往返不丢 |
+| P1-3 add 响应丢失+重核失败后仍可改名重试 | **已修复** | `probe-p13-lock.mjs`：重核失败后输入框 `disabled=true`、主按钮变「重新核对」、`postCount` 保持 1；点「重新核对」后确认落库则关表单，`hostSubtasks=1` |
+| P2-1 steer 失败回滚硬编码 `needs_review` | **已修复（范围比报告大）** | `probe-p21-steer.mjs`：seed `status=pending`、`reviewRequired=false`，steer 抛错后磁盘 deepEqual 回前像；把回滚改回旧写法后同一探针变红（`afterStatus=in_progress`） |
+| P2-2 `set_subtask_status`/`check(in_progress)` 不预检 holder | **已修复** | `probe-single-active.mjs` P2-2：排队任务上 `check(in_progress)` 被拒，现有 holder 不受影响 |
+| P2-3 `set_status(holder,'pending')` 不停 active 子任务 | **已修复** | `probe-single-active.mjs` P2-3：暂停 holder 后下一个任务被提升为 in_progress，不再全部饥饿排队 |
+| P2-4 A 的在途保存失败提示落到 B 的表单 | **已修复** | `c039-probe-session.mjs`：切到 B 后 A 的 500 失败不再显示，`errorAfter=""`，B 草稿保留、POST 仍只 1 条 |
+| P2-5 任务级「更多」菜单无 role/aria/焦点/Esc | **已修复** | `probe-p25-menu.mjs`：`role=group`、`aria-label="任务操作"`、6 个按钮、焦点落在 BUTTON；Esc 后菜单与触发器均关闭 |
+
+### 0.1 逐条修复与证据
+
+| 编号 | 根因 | 修复 | 探针证据 |
+|---|---|---|---|
+| P1-1 | `ensureActiveSubtask` 见到任一 `in_progress` 就早退；`create`/`edit_subtask`/`set_subtask_status` 无单任务单 active 预检；`reconcileTurnEnd` 只取第一个 active | 建立「单任务至多一个 in_progress 子任务」不变量：`create` 归一化传入子任务状态，`edit_subtask` 重开第二项被拒，`set_subtask_status` 启动第二项被拒，读入时修复历史多 active 数据 | `probe-single-active.mjs` 6 项（P1-1a/b/c/d 与 P2-2/P2-3）全过 |
+| P1-2 | `normalizeSubtaskKeys`/`normalizeCreateKeys` 在**载入**时按 5000 计数 `break`，静默丢弃最新键 | 载入不截断，键全部读回；上限只在写入端做确定性淘汰，且永不淘汰墓碑 | `probe-p12-ledger.mjs` 3 项；对照冻结快照 0.3.9 同一探针报 `replay of ck-5199 must not create a second task; got 2` |
+| P1-3 | 重核失败只 `setEditError` 就 return，不锁表单；改标题即清 requestId 换新键，绕过幂等 | 新增 `recheckRequired` + `formLocked`；重核失败冻结标题/完成标准/主按钮，主按钮变「重新核对」且只重读不发 mutation；`editDraft` 在锁定时直接 return（jsdom 的 `setValue` 绕过 `disabled`，只靠 disabled 会让草稿与提交内容静默分叉） | `probe-p13-lock.mjs` 2 项：`inputDisabled=true`、`primaryLabel="重新核对"`、`postCount=1`；解锁后 `uniqueRequestIds=1`、`hostSubtasks=1` |
+| P2-1 | 失败回滚只记住 `resumed` 布尔，一律写 `needs_review`；不恢复 `reviewRequired`/子任务状态 | `maybeContinueTurn` 在 `continuationTarget` 之后快照 `{status, reviewRequired, updatedAt, subtasks[]}`，两处失败分支改为整形状 `restoreBefore()`；只在真的发生过变更（`mutated`）时回滚 | `probe-p21-steer.mjs`；变体对照（旧回滚）变红 |
+| P2-2/P2-3 | holder 预检只在 `set_status` 的部分分支 | 在 `set_subtask_status`/`check(in_progress)` 修改字段前做与 `set_status` 一致的 holder 预检并拒绝；`set_status` 离开执行态时把 active 子任务规范退回 pending 并触发提升 | `probe-single-active.mjs` P2-2/P2-3 |
+| P2-4 | 保存回调只判断是否仍是当前保存者，未比对 session/generation；B 的新表单复用了全局 `editError` | 新增 `viewRef`（每次渲染写入当前 `{sessionId, generation}`），`saveIdle`/`endSave` 与它比对。**关键**：`store` 是每会话一个对象，闭包捕获的 A 的 store 其 `sessionId` 永不变化，与 `store.sessionId` 比对永远为真 | `c039-probe-session.mjs`：修复前 `[DBG] mine=true storeSid=SESSION_A`，修复后 `mine=false`，`errorAfter=""` |
+| P2-5 | 任务级菜单未复用子任务菜单的可访问性处理 | 容器补 `role="group"` + `aria-label` + 首项 `ref` 焦点（`dataset.twpTaskFocused` 防重复抢焦点）；新增 `taskMenuFor` 的 Esc effect（置于 `taskPendingDelete` 声明之后） | `probe-p25-menu.mjs` 2 项 |
+| 附带 | 任务 `create` 的幂等键缺少「载荷变了就换键」逻辑（`add_subtask` 有） | 新增 `lastTaskCreateSent`，比对 `{title, notes, placement}` 签名；变化即换新键 | `c039-probe-recovery.mjs` 由 2 PASS/1 FAIL 变为 3 PASS/0 FAIL：两次 create 得到**不同** requestId |
+
+### 0.2 修复过程中自身引入并修正的问题
+
+- P2-5 的 Esc effect 最初写在 `taskPendingDelete` 声明**之前**，触发 TDZ 风险；移到声明之后。
+- `probe-p21-steer.mjs` 第一版误以为续跑挂在 `turn/end` 或 `session/event`，实际挂在 `agent/turn-stopping`（`index.js` 的 `ctx.on('agent/turn-stopping', ({ agent }) => ...)`），且 `reviveStalledSession` 的候选排除 `needs_review`。改为直接 seed「`status=pending` + 一个 `in_progress` 子任务」这一真实可达形状。
+- 对照变体最初用 PowerShell `Get-Content -Raw`/`Set-Content` 改写 `index.js`，PowerShell 5 默认按 ANSI 读、按 UTF-8 写，把中文注释读成乱码，写出后语法错误（`missing ) after argument list`）。改用 Node 以 `utf8` 读、只替换最后一处、`utf8` 写，变体才可运行。教训：改写含中文的源码一律用 Node/`-Encoding utf8`，不要用 PowerShell 默认编码往返。
+- `run-all-suites.mjs` 最初只校验 exit 0。JSDOM 探针会用 `result()` 打印 `FAIL |` 但脚本本身 exit 0，于是「有失败断言」的套件会被报成绿色。现在对探针类套件同时校验必须出现 `PASS |`、不得出现 `FAIL |`。另：新增探针目录名是 `twp-0390-*`，runner 首版误写 `wp-0390-*`，报 6 个 `missing`。
+
+### 0.3 全量回归（0.3.10）
+
+`run-all-suites.mjs` 统一执行 **26 个套件**，结果 `TOTAL 26, PASSED 26, FAILED 0`（exit 0）。清单同时覆盖历史宿主套件与本轮新增探针，且对探针类套件额外校验「必须出现 `PASS |`、不得出现 `FAIL |`」——因为 JSDOM 探针用 `result()` 打印失败行但脚本仍 exit 0，只看退出码会把带失败断言的套件报成绿色。
+
+- 历史宿主套件 18 个：`test-031-fixes`、`test-autocontinue`、`test-contract`、`test-data-layer`、`test-holder`、`test-ledger-map`、`test-lifecycle`、`test-migration`、`test-numbering`、`test-p04-tombstone`、`test-pending-consistency`、`test-preset-identity`、`test-scheduled`、`test-state`、`verify-16-a11y`、`verify-16-confirm-arrival`、`verify-16-confirm-happy`、`probe-review-open-items`。
+- 0901 复评新增宿主探针 2 个：`probe-single-active`（6 项不变量）、`probe-p12-ledger`（3 项账本）。
+- 本轮新增宿主探针 1 个：`probe-p21-steer`。
+- 本轮新增客户端探针 5 个：`c039-probe-a11y`（10 项）、`c039-probe-recovery`（3 项）、`c039-probe-session`、`probe-p13-lock`（2 项）、`probe-p25-menu`（2 项）。
+
+真实浏览器 e2e 在 0.3.9 上重跑：`probe-e2e-numbering`（编号重排，含 十二）、`probe-e2e-states`（折叠/展开/清空/换会话保高度）、`probe-e2e-drag`（含窗口缩小回收）、`probe-e2e-p17b`（删除失败错误归属且折叠态可见）均 exit 0；本轮改动不触碰这些路径，未重跑。
 
 `probe-e2e-p14.mjs` 在 0.3.9 上 exit 1，属**断言过期**：它断言删除失败出现 `1` 个 `.twp-inline-error` 且该节点**不在任何任务行内**（`rowIndex === -1`），即 0.3.8 之前的全局横幅行为；0.3.8 起错误有意改成按任务归属（`.twp-edit-error` + `data-twp-delete-error`），`p17b` 是这一行为的当前探针并通过。p14 的 P1-4 断言（键盘调高后重挂载保持 `sized`）仍然有效；该文件不应再计入回归，见第 5 节。
 
 ## 0. 0.3.8 本轮改动
 
-报告：`E:\deepseek_harness\temp\_eval\twp-0701-review-report.md`。
+报告：`_eval/twp-0701-review-report.md`。
 
 ### 0.1 逐条修复与证据
 
@@ -258,7 +386,15 @@
 | R4 | `set_notice_frequency` 接受未知档位与空 payload，且非法间隔被静默忽略而回复成功 | 入口四道校验：档位白名单、至少一个已识别字段、间隔 1–50 整数、模式仅 `throttled`/`off`/`always`；任一不合法**整请求拒绝**、不改动已存设置，并给出具体原因 |
 ## 2. 验证
 
-对当前源码快照（`index.js` SHA256 前缀 `5B37B1CA6072F860`、`client.js` `E9456E5320E70333`）运行：
+对当前 0.3.14 源码快照运行（SHA-256 全值）：
+
+| 文件 | SHA-256 |
+|---|---|
+| `index.js` | `b4e20e7fda1d02c0eb3a9c286bb115bf621c34ac603b23abdc9ff2cf7e09a69e` |
+| `client.js` | `a940f7c60b0d3dec20ed07118b76f708731499f7d15ad17042df9d872aada6c2` |
+| `package.json` | `12286d67f55ef1c258c35b70bc9e9c785887cc70d898af4b7e66149936f22a11` |
+
+下表为历史各轮修复对应的套件与覆盖（0.3.14 全量清单见第 0.3 节，共 41 个套件全绿）：
 
 | 套件 | 结果 | 覆盖 |
 |---|---|---|
@@ -293,14 +429,14 @@
 
 ## 3. 真实 Host 状态
 
-- `plugin_manager set_plugin` 返回 `application: applied`；Host 已加载当前源码。
-- 实际数据目录：`C:\Users\job_p\.dsh\profiles\desktop\plugin-data\task-window-popup\tasks.json`（数据版本 5，含 `settings.noticeMode`、`noticeEvery`、`normalEvery`、`noticePreset`）。
-- legacy 文件 `C:\Users\job_p\.dsh\task-window-popup\tasks.json`（version 3）保留为回滚备份。
-- 注意：客户端改动需要刷新一次 Web 页面才能看到新 UI。
+- `plugin_manager set_plugin` 返回 `application: applied`；Host 已热加载 0.3.14 源码（未重启进程）。
+- 实际数据目录：`<profile-dir>/plugin-data/task-window-popup/tasks.json`（数据版本 5，含 `settings.noticeMode`、`noticeEvery`、`normalEvery`、`noticePreset`）。
+- legacy 文件 `<home>/.dsh/task-window-popup/tasks.json`（version 3）保留为回滚备份。
+- 注意：客户端改动需要刷新一次 Web 页面才能看到新 UI；本轮 `client.js` 的改动只涉及迟到响应的会话归属判定（`stillMine` 与 generation 比较），不改变 DOM 结构。
 
-## 4. 与 0.3.0 / 0.3.1 / 0.3.2 交付包的差异
+## 4. 与历史交付包的差异
 
-`task-window-popup.zip` 已重建为 0.3.4，SHA256 见 `task-window-popup.zip.sha256`。0.3.0–0.3.3 的旧包都不再对应本源码。
+`task-window-popup.zip` 已重建为 0.3.14，SHA256 见 `task-window-popup.zip.sha256`。0.3.0–0.3.13 的旧包都不再对应本源码。
 
 ## 5. 陈旧探针说明
 
@@ -331,25 +467,29 @@
 4. 客户端 UI 的自动化覆盖分两层：headless Chrome 加载真实 React 与真实 `client.js`、读回真实 DOM（编号、状态、拖拽、错误归属），以及 JSDOM 断言可访问性与确认弹窗行为。两者都不是人工的像素级手感验收，真实鼠标的手感仍需一次人工确认。
 5. notice 节流基于调用计数，长任务里仍会有周期性注入；需要彻底静默可选 `off`。六档的间隔是固定的（7/5/3/2），只有“默认”档开放自定义 1–50。
 6. `/state` 的 revision 以全局 `updatedAt` 为准，其他会话写入会让当前会话多刷新一次。
-7. 幂等账本上限 50 条：极端情况下用户在 50 次增删之后重放一个很旧的键，会被当作全新请求处理（不会报错，但也无法再去重）。墓碑不会无限增长。
+7. 幂等账本**没有容量上限**：键按请求 id 存进 map，只有显式删除或清空才移除，因此不存在「重放一个很旧的键被当作全新请求」的窗口。代价是账本随增删次数线性增长（每键一条小记录）；若将来需要淘汰，必须同时保证「已落盘项全部可读回」且永不淘汰墓碑，不能像 0.3.9 那样在载入时截断。
 8. 旧记录（`placementKnown:false`）只比较 title 与 doneWhen，位置差异被有意忽略；这是为了不把历史数据判成冲突，代价是这类记录的位置无法通过重放纠正。
 9. 歧义失败检测依赖客户端能成功 `refresh()`；若刷新也失败，客户端会保留"可能已保存"的提示而不谎报成功，需要用户自行核对任务条。
 10. `set_notice_frequency` 的白名单是运行时校验，不是类型系统约束；`/action` 与工具入口共用同一套检查。
+11. 重核冻结态按「会话 → 任务」两层键存在内存里，不落盘：刷新页面或重启 Host 后，未决的「待核对」会丢失，此时只能靠用户自己核对任务条。冻结的目的是防止同一次未知结果被重复提交，而不是跨重启的幂等保证——后者由宿主账本承担。
+12. 同名任务兜底用了「创建前 id 集合 diff」，它要求两次快照之间没有**其他会话**插入任务；若有，候选会多于一个，客户端选择放弃展开（不猜），代价是这一次新建任务后需要手动展开。
 
 ## 7. 交付清单
 
 - `task-window-popup/`：源目录（index.js、client.js、package.json、cordis.patch.yml、locale、icon.svg）
 - `README.md`：使用 / 数据 / 兼容 / 性能 / 工具 / 验证 / 限制
 - `DELIVERY_CHECK.md`：本报告
-- 回归脚本：`E:\deepseek_harness\temp\_eval\twp-032-live-tests\`（直接指向 live 源码 `E:\deepseek_harness\temp\task-window-popup`；由复核方的 0.3.2 探针套件复制并改路径而来，另加本轮新增的 `probe-m2-fingerprint.mjs`）
+- 回归清单：`twp-investigate/run-all-suites.mjs`（41 个套件，全部指向 live 源码）
+- 本轮新增探针：`wp-1112-probes`（`host-1112-signature.mjs`、`host-1113-legacy-v1.mjs`、`client-1112-late-reload.mjs`；`c039-harness.mjs` 为探针公共夹具，`_repoint-harness.mjs` 是其快照重定向补丁）
+- 历史探针：`_eval/twp-032-live-tests`、`_eval/twp-1001-*`
 
 ## 8. 全量回归说明
 
-0.3.9 起以一个清单统一执行，避免"哪些脚本算回归"靠口口相传：`E:\deepseek_harness\temp\twp-investigate\run-all-suites.mjs` 列出 17 个套件并逐个校验 exit 0，每个套件运行时都会拿到一个独立的临时 `DSH_TASK_WINDOW_DATA_DIR`，因此任何脚本都不可能写到真实 profile。当前结果：**17/17 exit 0**。
+0.3.9 起以一个清单统一执行，避免"哪些脚本算回归"靠口口相传：`twp-investigate/run-all-suites.mjs` 逐个校验每个套件，每个套件运行时都会拿到一个独立的临时 `DSH_TASK_WINDOW_DATA_DIR`，因此任何脚本都不可能写到真实 profile。0.3.14 当前结果：**TOTAL 41, PASSED 41, FAILED 0**。
 
 `diag-p0`、`diag-open-items`、`diag-rest`、`verify-stale-probes` 四支诊断探针另外单跑，均 exit 0（`still-buggy 0`）。
 
-历史上 `E:\deepseek_harness\temp\twp-investigate` 与 `E:\deepseek_harness\temp\_eval\twp-032-live-tests` 合计 82 个 `.mjs` 的普查结果为 78 个 exit 0；其中 4 个失败已核实与本轮改动无关：
+历史上 `twp-investigate` 与 `_eval/twp-032-live-tests` 合计 82 个 `.mjs` 的普查结果为 78 个 exit 0；其中 4 个失败已核实与本轮改动无关：
 
 | 脚本 | 情况 |
 |---|---|

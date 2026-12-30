@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-window-popup",
-  "version": "0.3.9",
+  "version": "0.3.14",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -8,7 +8,7 @@
     "node": ">=20"
   },
   "dshCompatibility": ">=0.2.2-rc.5 <0.5.0",
-  "description": "A task list above the composer with a persistent self-state, cross-turn confirmation/review handling, scheduled-task history, a version-tolerant reminder adapter, recoverable atomic state, revision-based polling, per-subtask insert/edit/delete with a bounded idempotency ledger, and ambiguous-failure detection. No npm dependencies.",
+  "description": "A task list above the composer with a persistent self-state, cross-turn confirmation/review handling, scheduled-task history, a version-tolerant reminder adapter, recoverable atomic state, and revision-based polling. 0.3.14 scopes the authoring-form identity to the add writers that need it, so an unrelated delete still settles after the user reopens an editor. No npm dependencies.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

@@ -26,6 +26,8 @@ window.__ModuleLoader__.load({
       scheduledTask: '自动',
       runCount: '第 {count} 次',
       userConfirmed: '用户确认',
+      unresolvedAdd: '待核对',
+      unresolvedAddHint: '该任务上一次新增的结果未知：请重新打开新增表单并核对，再决定是否提交。',
       taskNumber: '任务编号',
       subtaskNumber: '子任务编号',
       noticeFrequency: '自状态频率',
@@ -53,6 +55,8 @@ window.__ModuleLoader__.load({
       deleteMaybeApplied: '上次删除可能已生效，正在核对…',
       recheckFailed: '核对失败，当前状态未知：',
       retrySafe: '可以重试。',
+  recheckOnly: '请先点击“重新核对”，确认这次新增是否生效。',
+  recheckAction: '重新核对',
       checkBeforeRetry: '请先确认列表，再决定是否重新提交。',
       deleteRunningHint: '这是当前进行中的子任务，删除后会自动开始下一项。',
       moreActions: '更多操作',
@@ -137,6 +141,8 @@ window.__ModuleLoader__.load({
       scheduledTask: 'Auto',
       runCount: 'Run {count}',
       userConfirmed: 'User confirmed',
+      unresolvedAdd: 'Unverified',
+      unresolvedAddHint: 'The last add on this task has an unknown outcome. Reopen the add form and re-check before submitting again.',
       taskNumber: 'Task number',
       subtaskNumber: 'Subtask number',
       noticeFrequency: 'Self-state rate',
@@ -164,6 +170,8 @@ window.__ModuleLoader__.load({
       deleteMaybeApplied: 'The previous delete may have applied; checking…',
       recheckFailed: 'Check failed, so the current state is unknown:',
       retrySafe: 'It is safe to retry.',
+  recheckOnly: 'Click "Re-check" first to confirm whether this add went through.',
+  recheckAction: 'Re-check',
       checkBeforeRetry: 'Check the list before submitting again.',
       deleteRunningHint: 'This is the running subtask; the next one starts automatically.',
       moreActions: 'More actions',
@@ -719,6 +727,11 @@ window.__ModuleLoader__.load({
   border: 1px solid var(--dsw-alias-state-success-primary);
 }
 .twp-inline-load-error { color: var(--dsw-alias-state-error-primary); }
+.twp-inline-unresolved {
+  flex: none; font-size: 9px; line-height: 14px; padding: 0 5px;
+  border-radius: 999px; color: var(--dsw-alias-state-warn-primary);
+  border: 1px dashed var(--dsw-alias-state-warn-primary);
+}
 .twp-inline-freqbar {
   position: absolute; top: 6px; right: 12px; z-index: 2;
   display: flex; align-items: center; gap: 4px;
@@ -1587,8 +1600,13 @@ window.__ModuleLoader__.load({
       const cyclePreset = async () => {
         const order = ['low', 'medium', 'normal', 'high', 'off', 'always']
         const next = order[(order.indexOf(currentPreset) + 1) % order.length]
+        // The frequency bar is one shared widget across sessions: a refusal that
+        // arrives after a switch would be printed next to the tier the new
+        // session is running.
+        const generation = store.generation
         setEveryError('')
         const body = await store.setNoticeFrequency(next)
+        if (generation !== store.generation) return
         if (body === null || body.ok !== true) {
           // A refused tier change must not look applied: the button keeps showing the
           // tier that is still running and the reason appears next to the editor.
@@ -1608,8 +1626,12 @@ window.__ModuleLoader__.load({
           setEveryDraft(String(normalEvery))
           return
         }
+        const generation = store.generation
         setEveryError('')
         const body = await store.setNoticeFrequency('normal', { normalEvery: value })
+        // Same reasoning as the tier: a late refusal must not rewrite the
+        // interval field of the session now on screen.
+        if (generation !== store.generation) return
         if (body === null || body.ok !== true) {
           // The host refused the write: say so and put the field back to the value
           // that is actually running, instead of showing a number that never applied.
@@ -1628,13 +1650,53 @@ window.__ModuleLoader__.load({
       // dock refused to save at all, and a late response from the previous
       // session wrote its error into the new one.
       const savingRef = React.useRef(null)
+      // The session/generation currently on screen. `saveIdle` and `endSave` must
+      // compare against THIS, not against the `store` captured by the click
+      // handler: each session owns its own store object, so a handler started in
+      // session A keeps A's store forever (its sessionId and generation never
+      // change). Comparing against the closure made every late response look
+      // "mine", so an A failure was written into B's form.
+      const viewRef = React.useRef({ sessionId: '', generation: -1 })
+      viewRef.current = { sessionId: store.sessionId, generation: store.generation }
+      // Which authoring form is on screen. Session and generation identify the
+      // conversation; they do NOT change when the user cancels an editor and
+      // opens another one in the same conversation, so an old attempt's late
+      // answer looked "mine" and closed the new form under the user's cursor.
+      // `formSeqRef` is monotonic on purpose: deriving the number from the
+      // previous `editing` object would restart at 1 after a cancel (editing is
+      // null by then) and collide with the attempt it was supposed to outrun.
+      const formAttemptRef = React.useRef(null)
+      formAttemptRef.current = editing
+      const formSeqRef = React.useRef(0)
+      const nextFormAttempt = () => {
+        formSeqRef.current += 1
+        return formSeqRef.current
+      }
       const saveIdle = () =>
         savingRef.current === null ||
-        savingRef.current.sessionId !== store.sessionId ||
-        savingRef.current.generation !== store.generation
-      const beginSave = () => {
+        savingRef.current.sessionId !== viewRef.current.sessionId ||
+        savingRef.current.generation !== viewRef.current.generation
+      // `bindForm` is opt-in and only the two ADD writers pass it. Reading the
+      // open form's number for EVERY write was wrong: while any add editor is
+      // open, a delete started before the user cancelled and reopened that
+      // editor would capture the old number, then fail its own late check and
+      // skip the code that settles the delete. The delete was left showing
+      // "checking…" forever even though its re-read had succeeded.
+      //
+      // Only an add's own late answer needs to be discarded when the editor it
+      // belonged to is gone; nothing else is tied to an editor's lifetime.
+      const beginSave = ({ bindForm = false } = {}) => {
         if (!saveIdle()) return false
-        savingRef.current = { sessionId: store.sessionId, generation: store.generation }
+        savingRef.current = {
+          sessionId: store.sessionId,
+          generation: store.generation,
+          attempt:
+            bindForm &&
+            formAttemptRef.current !== null &&
+            typeof formAttemptRef.current.attempt === 'number'
+              ? formAttemptRef.current.attempt
+              : undefined,
+        }
         setSaving(true)
         return savingRef.current
       }
@@ -1645,17 +1707,29 @@ window.__ModuleLoader__.load({
       // The lock is released by IDENTITY, not by "clear whatever is there": if a
       // save in session A is still in flight when the user switches to B, B's
       // own save can take the lock, and A's late `finally` must not release it.
+      // Whether a token still belongs to the view on screen. Every handler keeps
+      // its token and re-asks this after EACH await: releasing the lock in a
+      // `finally` only protects the code before the next await, so a re-read
+      // that resolved after the user switched sessions used to fall through into
+      // the new session's form state and close it.
+      const stillMine = (token) =>
+        token !== null &&
+        token !== false &&
+        token.sessionId === viewRef.current.sessionId &&
+        token.generation === viewRef.current.generation &&
+        // Same session, same generation, but a DIFFERENT form: the user closed
+        // the editor this write belongs to and opened a new one. Cancelling and
+        // reopening does not change session or generation, so without this the
+        // late answer was treated as belonging to the form on screen and closed
+        // it — silently discarding the draft the user had just typed.
+        (token.attempt === undefined ||
+          (formAttemptRef.current !== null && token.attempt === formAttemptRef.current.attempt))
       const endSave = (token) => {
         if (savingRef.current === token) {
           savingRef.current = null
           setSaving(false)
         }
-        return (
-          token !== null &&
-          token !== false &&
-          token.sessionId === store.sessionId &&
-          token.generation === store.generation
-        )
+        return stillMine(token)
       }
       // `store.reload()` rejects on a dropped connection. Every caller uses the
       // re-read to decide whether an ambiguous write landed, so an unhandled
@@ -1677,10 +1751,21 @@ window.__ModuleLoader__.load({
       // response so the retry replays instead of duplicating, and rotates only
       // after a confirmed success or when the form is reopened.
       const taskCreateRequestId = React.useRef('')
+      // What the current create key was last sent with. Without this the key
+      // outlived the payload it described: a create whose response was lost,
+      // then retried with a new title, replayed the OLD key, the host answered
+      // with the task it had already made under the old title, and the client
+      // closed the form as if the new title had been saved.
+      const lastTaskCreateSent = React.useRef(null)
       const newTaskCreateRequestId = () =>
         'task_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
+      // The task ids present before a create was sent. Used only as a fallback
+      // identity for a host that does not report `createdTaskId`: the new task is
+      // the one whose id was absent, not the one whose title matches.
+      const createBaselineIds = React.useRef(null)
       const resetTaskCreateRequest = () => {
         taskCreateRequestId.current = ''
+        lastTaskCreateSent.current = null
       }
       // What the current key was last sent with. A retry that changes any of these
       // is a different request, not a replay, and must carry a fresh key.
@@ -1692,6 +1777,67 @@ window.__ModuleLoader__.load({
         lastAddSent.current = null
       }
       const [editError, setEditError] = React.useState('')
+      // After an ambiguous add whose re-read ALSO failed, the host state is
+      // unknown: the write may or may not have committed. Editing the draft or
+      // submitting again is a NEW request that would either duplicate the
+      // subtask or be silently deduped against a key the user can no longer see,
+      // so the form is frozen to exactly one action: re-check.
+      //
+      // This is recorded per TASK ID, not as one boolean for "the form". An
+      // unknown write is a fact about that task: it does not stop being true
+      // because the form was closed, another row was opened, or the user came
+      // back later. Keeping it per task is also what keeps the idempotency key
+      // it was sent with, so a replay after a failed re-read is deduped by the
+      // host instead of inserting a second subtask.
+      //
+      // Keyed by session, then by task. Keying by task alone was a cross-session
+      // leak: the dock keeps this state while the session on screen changes, so
+      // session B opened with A's frozen form and A's idempotency key. Surviving
+      // a switch is still wanted for the session it belongs to, which is why the
+      // outer map is not cleared on switch: returning to A must restore A's
+      // pending question instead of silently forgetting an unknown write.
+      const [unresolvedAdds, setUnresolvedAdds] = React.useState({})
+      const sessionUnresolvedAdds =
+        unresolvedAdds[typeof sessionId === 'string' ? sessionId : ''] || {}
+      const unresolvedAddFor = (taskId) =>
+        typeof taskId === 'string' && taskId !== ''
+          ? sessionUnresolvedAdds[taskId]
+          : undefined
+      const markAddUnresolved = (taskId, record) => {
+        if (typeof taskId !== 'string' || taskId === '') return
+        const key = typeof sessionId === 'string' ? sessionId : ''
+        setUnresolvedAdds((current) => ({
+          ...current,
+          [key]: { ...(current[key] || {}), [taskId]: record },
+        }))
+      }
+      const clearAddUnresolved = (taskId) => {
+        if (typeof taskId !== 'string' || taskId === '') return
+        const key = typeof sessionId === 'string' ? sessionId : ''
+        setUnresolvedAdds((current) => {
+          const own = current[key]
+          if (own === undefined || own[taskId] === undefined) return current
+          const nextOwn = { ...own }
+          delete nextOwn[taskId]
+          return { ...current, [key]: nextOwn }
+        })
+      }
+      // The unknown add belonging to the form currently open, if any.
+      const formUnresolved =
+        editing !== null && editing.subtaskId === 'new'
+          ? unresolvedAddFor(editing.taskId)
+          : undefined
+      const recheckRequired = formUnresolved !== undefined
+      // Inputs accept typing only while the request state is known. A frozen form
+      // still shows the draft so the user can see what was submitted.
+      const formLocked = saving || recheckRequired
+      // `disabled` alone is not the guarantee: a programmatic event or an
+      // assistive tool can still reach onChange. The handler itself must refuse,
+      // otherwise the draft silently diverges from what was actually sent.
+      const editDraft = (patch) => {
+        if (formLocked) return
+        setDraft((current) => ({ ...current, ...patch }))
+      }
       // Deleting a subtask is destructive, so it takes a second click on the same
       // row. The value is the subtask id awaiting confirmation, or null.
       const [pendingDelete, setPendingDelete] = React.useState(null)
@@ -1728,6 +1874,20 @@ window.__ModuleLoader__.load({
       const [taskEditing, setTaskEditing] = React.useState(null)
       const [taskDraft, setTaskDraft] = React.useState({ title: '', notes: '' })
       const [taskPendingDelete, setTaskPendingDelete] = React.useState(null)
+      // The subtask cluster closes on Escape; the task cluster had no such
+      // handler, so a keyboard user who opened it could only get out with a
+      // mouse. Escape also disarms a pending task delete, matching the subtask
+      // menu's behaviour.
+      React.useEffect(() => {
+        if (taskMenuFor === null) return undefined
+        const onKeyDown = (event) => {
+          if (event.key !== 'Escape') return
+          setTaskMenuFor(null)
+          setTaskPendingDelete(null)
+        }
+        document.addEventListener('keydown', onKeyDown)
+        return () => document.removeEventListener('keydown', onKeyDown)
+      }, [taskMenuFor])
       const [taskError, setTaskError] = React.useState('')
       // Which task the current error belongs to. A single global error made a
       // failed delete on a collapsed task invisible, then showed it under an
@@ -1790,13 +1950,42 @@ window.__ModuleLoader__.load({
                 : position === 'before'
                   ? { beforeTaskId: anchor }
                   : { afterTaskId: anchor }
+            const payloadSignature = JSON.stringify({
+              title,
+              notes: taskDraft.notes,
+              placement,
+            })
+            // Same reasoning as the subtask add: an unchanged payload keeps the
+            // key so a real replay is deduped, but a changed payload is a
+            // DIFFERENT create and must carry a fresh key, or the host answers
+            // with the task the old title already created.
+            const previousCreate = lastTaskCreateSent.current
+            if (
+              previousCreate !== null &&
+              previousCreate.requestId === taskCreateRequestId.current &&
+              previousCreate.signature !== payloadSignature
+            ) {
+              taskCreateRequestId.current = ''
+            }
             if (taskCreateRequestId.current === '') {
               taskCreateRequestId.current = newTaskCreateRequestId()
             }
+            const createRequestId = taskCreateRequestId.current
+            lastTaskCreateSent.current = {
+              requestId: createRequestId,
+              signature: payloadSignature,
+            }
+            // Snapshot the ids present BEFORE the write, for the fallback identity
+            // used when a host does not report `createdTaskId`.
+            createBaselineIds.current = new Set(
+              (store.state.tasks || [])
+                .map((item) => (item !== null && typeof item === 'object' ? item.id : ''))
+                .filter((id) => typeof id === 'string' && id !== ''),
+            )
             body = await store.action('create', {
               title,
               notes: taskDraft.notes,
-              requestId: taskCreateRequestId.current,
+              requestId: createRequestId,
               ...placement,
             })
           }
@@ -1817,10 +2006,33 @@ window.__ModuleLoader__.load({
           // A brand-new task has no plan yet, so land the user where the next
           // action is: expand it and open the subtask form right away. Reuse the
           // existing add flow instead of duplicating it here.
-          const title = taskDraft.title.trim()
-          const made = (body.tasks || []).find(
-            (item) => item.title === title && Array.isArray(item.subtasks),
-          )
+          //
+          // Identify the task by the id the host reports for THIS create, never by
+          // title: a session may hold several tasks with the same title, and
+          // matching on title attached the form to whichever came first, so the
+          // subtask was added to an older task.
+          const createdTaskId =
+            typeof body.createdTaskId === 'string' ? body.createdTaskId : ''
+          // Prefer the id the host reports. Older hosts do not report it, so fall
+          // back to a structural identity: the task present now whose id was not
+          // present before the call. That is still derived from data, never from
+          // the title, so duplicate titles cannot collide.
+          const beforeIds = createBaselineIds.current
+          createBaselineIds.current = null
+          const tasksAfter = Array.isArray(body.tasks) ? body.tasks : []
+          let resolvedId = createdTaskId
+          if (resolvedId === '' && beforeIds !== null) {
+            const fresh = tasksAfter.filter(
+              (item) => typeof item.id === 'string' && !beforeIds.has(item.id),
+            )
+            // Exactly one new task means the identity is unambiguous. More than
+            // one means another session or actor also created work, so guessing
+            // would be worse than opening nothing.
+            if (fresh.length === 1) resolvedId = fresh[0].id
+          }
+          const made = resolvedId === ''
+            ? undefined
+            : tasksAfter.find((item) => item.id === resolvedId)
           setTaskEditing(null)
           if (made !== undefined) {
             setExpandedTasks((current) => {
@@ -1924,6 +2136,10 @@ window.__ModuleLoader__.load({
             // task that is gone reports a confusing "unknown task id".
             failTask(task.id, t('deleteMaybeApplied'))
             const reread = await reloadChecked()
+            // Same cross-session guard as the form paths: the re-read can
+            // resolve after the user switched, and a late answer must not clear
+            // the confirmation dialog that belongs to the session now on screen.
+            if (!stillMine(token)) return
             if (reread.ok) {
               const stillThere = (store.state.tasks || []).some((item) => item.id === task.id)
               if (!stillThere) {
@@ -1963,14 +2179,26 @@ window.__ModuleLoader__.load({
       const beginAdd = (task) => {
         // Each new form gets a fresh idempotency key, so a double-submit of the same
         // form collapses to one subtask while a later, separate add still inserts.
+        //
+        // EXCEPT when this task already has an unresolved add: that key must be
+        // kept, so the retry is deduped by the host instead of inserting a
+        // duplicate. Rotating it here is exactly how "close and retry" produced
+        // two identical subtasks.
+        const pending = unresolvedAddFor(task.id)
         resetAddRequest()
-        addRequestId.current = newAddRequestId()
+        addRequestId.current = pending !== undefined ? pending.requestId : newAddRequestId()
         setEditing({
           taskId: task.id,
           subtaskId: 'new',
-          attempt: (editing && editing.attempt ? editing.attempt : 0) + 1,
+          attempt: nextFormAttempt(),
         })
-        setDraft({ title: '', doneWhen: '', evidence: '' })
+        // Show what was actually sent: the user cannot judge an unknown write
+        // against a blank draft.
+        setDraft(
+          pending !== undefined
+            ? { title: pending.title, doneWhen: pending.doneWhen, evidence: '' }
+            : { title: '', doneWhen: '', evidence: '' },
+        )
         setEditError('')
       }
       // 'end' appends, 'start' goes first, or anchor relative to a subtask.
@@ -1978,22 +2206,45 @@ window.__ModuleLoader__.load({
         // A new form means a new request: without this the key left over from a
         // FAILED add would be reused, and the host would dedupe a different subtask
         // against the earlier attempt while reporting success.
+        //
+        // That rotation is wrong while this task's add is still unresolved: the
+        // earlier attempt may have committed, so the key must survive to dedupe it.
+        const pending = unresolvedAddFor(task.id)
         resetAddRequest()
-        addRequestId.current = newAddRequestId()
+        addRequestId.current = pending !== undefined ? pending.requestId : newAddRequestId()
         setEditing({
           taskId: task.id,
           subtaskId: 'new',
-          position,
-          anchorId: anchorId || '',
-          attempt: (editing && editing.attempt ? editing.attempt : 0) + 1,
+          // A replay must target the row it was first sent for, not the one just
+          // clicked.
+          position: pending !== undefined && pending.placement !== null
+            ? pending.placement.position
+            : position,
+          anchorId: pending !== undefined && pending.placement !== null
+            ? pending.placement.anchorId
+            : anchorId || '',
+          attempt: nextFormAttempt(),
         })
-        setDraft({ title: '', doneWhen: '', evidence: '' })
+        setDraft(
+          pending !== undefined
+            ? { title: pending.title, doneWhen: pending.doneWhen, evidence: '' }
+            : { title: '', doneWhen: '', evidence: '' },
+        )
+        setEditError('')
+      }
+      // Closing a form never clears an unresolved add: the doubt is recorded on
+      // the task and survives its form. Refusing to close would trap the user
+      // whenever the host is unreachable and every re-check keeps failing, so the
+      // close only hides the form: the row keeps a warning badge, and reopening
+      // comes back frozen with the same key.
+      const closeForm = (taskId) => {
+        if (unresolvedAddFor(taskId) !== undefined) setEditError('')
+        setEditing(null)
         setEditError('')
       }
       const cancelEdit = () => {
         setEditing(null)
         setEditError('')
-        resetAddRequest()
       }
       // A second click on the armed button removes the subtask. The host keeps the
       // plan consistent: removing the running item starts the next one.
@@ -2016,6 +2267,10 @@ window.__ModuleLoader__.load({
           if (body !== null && body.ambiguous === true) {
             failDelete(task.id, t('deleteMaybeApplied'))
             const reread = await reloadChecked()
+            // A late re-read belongs to the session that started it; applying it
+            // here would close the delete confirmation of whichever session is
+            // on screen now.
+            if (!stillMine(token)) return
             if (!reread.ok) {
               failDelete(task.id, t('recheckFailed') + ' ' + reread.message)
               setPendingDelete(null)
@@ -2088,14 +2343,64 @@ window.__ModuleLoader__.load({
         }
         cancelEdit()
       }
+      // Re-read only. Used by the frozen form's single button and by callers that
+      // already know a write is in doubt; it never sends a mutation.
+      const recheckAdd = async (task) => {
+        if (!saveIdle()) return
+        const pending = unresolvedAddFor(task.id)
+        if (pending === undefined) {
+          setEditError('')
+          return
+        }
+        const token = beginSave({ bindForm: true })
+        if (!token) return
+        try {
+          const reread = await reloadChecked()
+          // The re-read can resolve after the user switched sessions. Everything
+          // below writes to the ONE shared form, so without this check a late
+          // answer from the previous session closed or cleared the form the user
+          // is now typing in.
+          if (!stillMine(token)) return
+          if (!reread.ok) {
+            setEditError(t('recheckFailed') + ' ' + reread.message + ' ' + t('recheckOnly'))
+            return
+          }
+          const landed =
+            store.state.tasks
+              .find((item) => item.id === task.id)
+              ?.subtasks?.find((item) => item.requestId === pending.requestId)
+          if (landed !== undefined) {
+            setEditError('')
+            clearAddUnresolved(task.id)
+            resetAddRequest()
+            setDraft({ title: '', doneWhen: '', evidence: '' })
+            cancelEdit()
+            return
+          }
+          // The re-read succeeded and the row is absent: the write is proven not
+          // to have landed, so the task is no longer in doubt. Dropping the key
+          // makes the next submit a genuinely new request.
+          clearAddUnresolved(task.id)
+          resetAddRequest()
+          setEditError(t('addNotSaved') + ' ' + t('retrySafe'))
+        } finally {
+          endSave(token)
+        }
+      }
       const saveAdd = async (task) => {
         if (!saveIdle()) return
+        // Frozen form: the only permitted action is the re-check below, so a
+        // stray click or Enter cannot turn an unknown state into a second write.
+        if (recheckRequired) {
+          await recheckAdd(task)
+          return
+        }
         const title = draft.title.trim()
         if (title === '') {
           setEditError(t('titleRequired'))
           return
         }
-        const token = beginSave()
+        const token = beginSave({ bindForm: true })
         if (!token) return
         const placement =
           editing !== null && editing.subtaskId === 'new'
@@ -2127,6 +2432,15 @@ window.__ModuleLoader__.load({
         if (addRequestId.current === '') addRequestId.current = newAddRequestId()
         const requestId = addRequestId.current
         lastAddSent.current = { requestId, title, doneWhen, placement: JSON.stringify(placement) }
+        // What a replay must repeat; kept with the unresolved record so reopening
+        // restores the original target row.
+        const placementRecord =
+          editing !== null && editing.subtaskId === 'new'
+            ? {
+                position: typeof editing.position === 'string' ? editing.position : '',
+                anchorId: typeof editing.anchorId === 'string' ? editing.anchorId : '',
+              }
+            : null
         try {
           body = await store.action('add_subtask', {
             taskId: task.id,
@@ -2147,8 +2461,24 @@ window.__ModuleLoader__.load({
           if (ambiguous) {
             setEditError(t('addMaybeSaved'))
             const reread = await reloadChecked()
+            // The write may have landed in the previous session; the re-read
+            // itself can also finish after the user moved on. Either way this
+            // answer describes a form that is no longer on screen, so it must
+            // not close, clear, or report into the current one.
+            if (!stillMine(token)) return
             if (!reread.ok) {
-              setEditError(t('recheckFailed') + ' ' + reread.message)
+              // The host state is still unknown, so nothing the user types here
+              // can be judged safe. Freeze the form and offer only re-check, and
+              // record the doubt ON THE TASK with its key so closing the form or
+              // reopening it later cannot rotate the key and duplicate the row.
+              markAddUnresolved(task.id, {
+                requestId,
+                title,
+                doneWhen,
+                placement: placementRecord,
+                at: Date.now(),
+              })
+              setEditError(t('recheckFailed') + ' ' + reread.message + ' ' + t('recheckOnly'))
               return
             }
             const landed = store.state.tasks
@@ -2157,10 +2487,14 @@ window.__ModuleLoader__.load({
             if (landed !== undefined) {
               // The write never needs repeating: retire the key and close the form.
               setEditError('')
+              clearAddUnresolved(task.id)
               resetAddRequest()
               cancelEdit()
               return
             }
+            // The re-read proved the row is absent, so the task is no longer in
+            // doubt and the key is retired for the next genuine submit.
+            clearAddUnresolved(task.id)
             setEditError(
               t('addNotSaved') + ' ' + ((body && body.message) || '') + ' ' + t('retrySafe'),
               )
@@ -2174,6 +2508,7 @@ window.__ModuleLoader__.load({
         }
         // Retire the key after a successful insert: reusing it for the NEXT genuine add
         // would make the host dedupe a new subtask against the one just created.
+        clearAddUnresolved(task.id)
         resetAddRequest()
         cancelEdit()
       }
@@ -2207,6 +2542,11 @@ window.__ModuleLoader__.load({
         setPendingDelete(null)
         clearDeleteError()
         addRequestId.current = ''
+        // Unresolved adds are keyed by session inside the map, so nothing from the
+        // previous session is visible here and nothing has to be thrown away:
+        // clearing the whole map here would also erase the session we are leaving,
+        // and returning to it would silently forget an unknown write. The map is
+        // therefore left intact; only the per-session slice is read.
         // The in-flight lock is dropped with the session: the previous session's
         // save may never answer, and holding the lock would block every write in
         // the session now on screen. Its late response is ignored by `endSave`.
@@ -2722,10 +3062,9 @@ window.__ModuleLoader__.load({
                                 type: 'text',
                                 value: draft.title,
                                 placeholder: t('newSubtaskTitle'),
-                                disabled: saving,
+                                disabled: formLocked,
                                 autoFocus: true,
-                                onChange: (event) =>
-                                  setDraft((current) => ({ ...current, title: event.target.value })),
+                                onChange: (event) => editDraft({ title: event.target.value }),
                               }),
                             ),
                             h(
@@ -2737,9 +3076,8 @@ window.__ModuleLoader__.load({
                                 value: draft.doneWhen,
                                 rows: 2,
                                 placeholder: t('newSubtaskDoneWhen'),
-                                disabled: saving,
-                                onChange: (event) =>
-                                  setDraft((current) => ({ ...current, doneWhen: event.target.value })),
+                                disabled: formLocked,
+                                onChange: (event) => editDraft({ doneWhen: event.target.value }),
                               }),
                             ),
                             editError ? h('div', { className: 'twp-edit-error' }, editError) : null,
@@ -2754,7 +3092,11 @@ window.__ModuleLoader__.load({
                                   disabled: saving,
                                   onClick: () => void saveAdd(task),
                                 },
-                                saving ? t('loading') : t('addSubtaskSave'),
+                                saving
+                                  ? t('loading')
+                                  : recheckRequired
+                                    ? t('recheckAction')
+                                    : t('addSubtaskSave'),
                               ),
                               h(
                                 'button',
@@ -2762,7 +3104,7 @@ window.__ModuleLoader__.load({
                                   type: 'button',
                                   className: 'twp-btn twp-dock-btn',
                                   disabled: saving,
-                                  onClick: cancelEdit,
+                                  onClick: () => closeForm(task.id),
                                 },
                                 t('cancelEdit'),
                               ),
@@ -2839,6 +3181,16 @@ window.__ModuleLoader__.load({
                               t('userConfirmed') + '：' + (task.confirmation.label || task.confirmation.optionId),
                             )
                           : null,
+                        unresolvedAddFor(task.id) !== undefined
+                          ? h(
+                              'span',
+                              {
+                                className: 'twp-inline-unresolved',
+                                title: t('unresolvedAddHint'),
+                              },
+                              t('unresolvedAdd'),
+                            )
+                          : null,
                         isAwaiting
                           ? h(
                               'button',
@@ -2880,7 +3232,26 @@ window.__ModuleLoader__.load({
                         taskMenuOpen
                           ? h(
                               'span',
-                              { className: 'twp-inline-row-actions' },
+                              {
+                                className: 'twp-inline-row-actions',
+                                role: 'group',
+                                'aria-label': t('moreTaskActions'),
+                                ref: (node) => {
+                                  // Mirror the subtask menu: the trigger reveals this
+                                  // cluster, so focus its first enabled action instead
+                                  // of leaving a keyboard user to Tab from the top. The
+                                  // dataset flag keeps a re-render from yanking focus
+                                  // back while the user moves through the buttons.
+                                  if (node === null || node === undefined) return
+                                  if (node.dataset.twpTaskFocused === '1') return
+                                  node.dataset.twpTaskFocused = '1'
+                                  const first = node.querySelector('button:not(:disabled)')
+                                  if (first !== null && first !== undefined &&
+                                      typeof first.focus === 'function') {
+                                    first.focus()
+                                  }
+                                },
+                              },
                               h(
                                 'button',
                                 {
@@ -3361,13 +3732,9 @@ window.__ModuleLoader__.load({
                                         type: 'text',
                                         value: draft.title,
                                         placeholder: t('newSubtaskTitle'),
-                                        disabled: saving,
+                                        disabled: formLocked,
                                         autoFocus: true,
-                                        onChange: (event) =>
-                                          setDraft((current) => ({
-                                            ...current,
-                                            title: event.target.value,
-                                          })),
+                                        onChange: (event) => editDraft({ title: event.target.value }),
                                       }),
                                     ),
                                     h(
@@ -3379,12 +3746,8 @@ window.__ModuleLoader__.load({
                                         value: draft.doneWhen,
                                         rows: 2,
                                         placeholder: t('newSubtaskDoneWhen'),
-                                        disabled: saving,
-                                        onChange: (event) =>
-                                          setDraft((current) => ({
-                                            ...current,
-                                            doneWhen: event.target.value,
-                                          })),
+                                        disabled: formLocked,
+                                        onChange: (event) => editDraft({ doneWhen: event.target.value }),
                                       }),
                                     ),
                                     editError
@@ -3401,7 +3764,11 @@ window.__ModuleLoader__.load({
                                           disabled: saving,
                                           onClick: () => void saveAdd(task),
                                         },
-                                        saving ? t('loading') : t('addSubtaskSave'),
+                                        saving
+                                          ? t('loading')
+                                          : recheckRequired
+                                            ? t('recheckAction')
+                                            : t('addSubtaskSave'),
                                       ),
                                       h(
                                         'button',
@@ -3409,7 +3776,7 @@ window.__ModuleLoader__.load({
                                           type: 'button',
                                           className: 'twp-btn twp-dock-btn',
                                           disabled: saving,
-                                          onClick: cancelEdit,
+                                          onClick: () => closeForm(task.id),
                                         },
                                         t('cancelEdit'),
                                       ),
@@ -3531,6 +3898,13 @@ window.__ModuleLoader__.load({
           label: optionId === 'custom' ? t('optCustomShort') : selected ? selected.label : optionId,
           customText: optionId === 'custom' ? customText.trim() : '',
         })
+        // This component instance outlives a session switch: it renders null
+        // between dialogs, so React keeps its state. A confirm sent from the
+        // previous session can therefore resolve after the new session's dialog
+        // opened, and its answer must not close that dialog or print its error
+        // into it. The bus names the store the visible dialog belongs to.
+        const shown = confirmBus.getSnapshot()
+        if (shown === null || shown.store !== store || shown.task.id !== liveTask.id) return
         setBusy(false)
         if (result && result.ok === true) {
           store.closeConfirm(liveTask.id)
