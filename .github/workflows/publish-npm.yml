@@ -4,9 +4,10 @@ name: publish-npm
 # The awesome-dsh-plugin market index only discovers packages on
 # registry.npmjs.org. Add an npm granular token as the repository secret
 # NPM_TOKEN before running this workflow; without it the job succeeds but skips
-# publication. Publishing uses npm's explicit staged-publishing flow so CI does
-# not need a token with 2FA bypass; the maintainer approves the staged release
-# in the npmjs.com Staged Packages tab.
+# publication. Publishing tries a direct publish first (which works when the
+# token is allowed to bypass 2FA), then falls back to npm's explicit
+# staged-publishing flow; the maintainer approves a staged release in the
+# npmjs.com Staged Packages tab.
 
 on:
   push:
@@ -103,9 +104,16 @@ jobs:
             echo "will publish to npmjs: $version"
           fi
 
-      - name: Stage release on npmjs
+      - name: Publish or stage release on npmjs
         if: steps.token.outputs.present == 'true' && steps.exists.outputs.skip != 'true'
-        run: npm stage publish --access public --provenance
+        run: |
+          set -eu
+          if npm publish --access public --provenance; then
+            echo "Published directly to npmjs."
+          else
+            echo "Direct publish was not accepted; trying explicit staged publishing."
+            npm stage publish --access public --provenance
+          fi
 
       - name: Verify npmjs publication
         if: steps.token.outputs.present == 'true' && steps.exists.outputs.skip != 'true'
