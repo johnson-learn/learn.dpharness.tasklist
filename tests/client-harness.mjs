@@ -1,0 +1,144 @@
+// JSDOM harness for the task-window-popup client regression tests.
+// The React/JSDOM modules are provided by the local review workspace; override
+// TWP_DEPS / TWP_JSDOM when running in another checkout.
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { createRequire } from 'node:module'
+const { JSDOM } = await import(
+  process.env.TWP_JSDOM
+  || 'file:///E:/deepseek_harness/temp/react-ssr-test/node_modules/jsdom/lib/api.js'
+)
+
+const DEPS = process.env.TWP_DEPS || 'E:\\deepseek_harness\\temp\\react-ssr-test\\node_modules'
+const depsRequire = createRequire(path.join(DEPS, 'noop.cjs'))
+const React = depsRequire('react')
+const SNAPSHOT = process.env.TWP_CLIENT
+  ? pathToFileURL(path.resolve(process.env.TWP_CLIENT)).href
+  : new URL('../client.js', import.meta.url).href
+
+export const response = (obj, status = 200) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => JSON.parse(JSON.stringify(obj)),
+  text: async () => JSON.stringify(obj),
+})
+
+export const task = (sessionId, id, title, extra = {}) => ({
+  id,
+  sessionId,
+  kind: 'manual',
+  title,
+  notes: '',
+  priority: 'medium',
+  status: 'pending',
+  reviewRequired: false,
+  runCount: 1,
+  callsSinceCheck: 1,
+  confirmation: null,
+  createdAt: 1000,
+  updatedAt: 1000,
+  subtasks: [],
+  currentSubtaskId: null,
+  ...extra,
+})
+
+export async function createHarness(fetchImpl) {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div><div id="overlay"></div></body></html>', {
+    url: 'http://127.0.0.1:63726/',
+    pretendToBeVisual: true,
+  })
+  const { window } = dom
+  for (const key of ['window', 'document', 'HTMLElement', 'Node', 'MouseEvent', 'Event', 'KeyboardEvent', 'InputEvent']) {
+    globalThis[key] = key === 'window' ? window : key === 'document' ? window.document : window[key]
+  }
+  Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true, writable: true })
+  globalThis.requestAnimationFrame = window.requestAnimationFrame.bind(window)
+  globalThis.cancelAnimationFrame = window.cancelAnimationFrame.bind(window)
+  window.confirm = () => true
+  globalThis.confirm = window.confirm
+  globalThis.fetch = fetchImpl
+  let pluginModule = null
+  window.__ModuleLoader__ = {
+    load({ factory }) {
+      pluginModule = factory((name) => {
+        if (name === 'react') return React
+        if (name === 'react-dom') return depsRequire('react-dom')
+        return depsRequire(name)
+      })
+    },
+  }
+  await import(SNAPSHOT + '?rev=' + Math.random().toString(36).slice(2))
+  const slots = new Map()
+  const dictionaries = new Map()
+  pluginModule.apply({
+    effect(fn) {
+      const d = fn()
+      if (typeof d === 'function') return d
+    },
+    on() { return () => {} },
+    slots: {
+      inject(name, fn) {
+        const d = fn()
+        return typeof d === 'function' ? d : undefined
+      },
+      register(spec, component) {
+        slots.set(spec.name + ':' + spec.id, { spec, component })
+        return () => {}
+      },
+    },
+    locale: {
+      register(ns, dict) {
+        dictionaries.set(ns, dict)
+        return () => {}
+      },
+      bind(ns) {
+        const dict = dictionaries.get(ns || 'task-window-popup') || {}
+        return (key, params) => {
+          const template = dict.zh?.[key] ?? dict.en?.[key] ?? key
+          if (params == null) return template
+          return template.replace(/\{(\w+)\}/g, (m, n) => (params[n] === undefined ? m : String(params[n])))
+        }
+      },
+    },
+    get() { return undefined },
+    config: {},
+  }, {})
+  const Dock = slots.get('conversation.input.dock:task-window-popup-inline')
+  const Overlay = slots.get('shell.overlay:task-window-popup-confirm')
+  const ReactDOMClient = depsRequire('react-dom/client')
+  const root = ReactDOMClient.createRoot(window.document.getElementById('root'))
+  const overlayRoot = ReactDOMClient.createRoot(window.document.getElementById('overlay'))
+  const act = React.act
+  const settle = async (ms = 40) => {
+    await act(async () => { await new Promise((r) => setTimeout(r, ms)) })
+  }
+  const renderDock = async (sessionId, extra = {}) => {
+    await act(async () => {
+      root.render(React.createElement(Dock.component, { sessionId, session: { id: sessionId, ...extra } }))
+      await new Promise((r) => setTimeout(r, 50))
+    })
+  }
+  const click = async (el, ms = 35) => {
+    if (!el) throw new Error('click target missing')
+    await act(async () => {
+      el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }))
+      await new Promise((r) => setTimeout(r, ms))
+    })
+  }
+  const unmount = async () => {
+    await act(async () => {
+      root.unmount()
+      overlayRoot.unmount()
+    })
+  }
+  return {
+    window,
+    document: window.document,
+    act,
+    settle,
+    renderDock,
+    click,
+    unmount,
+  }
+}

@@ -1,6 +1,6 @@
 # 任务弹窗插件交付验收报告 0.3.14
 
-> **当前版本增量（0.4.7，2026-12-31）**：修复队列接续与自状态选择按 `createdAt` 而非用户当前列表顺序排序的缺陷。前插到列表首位、创建时间较新的任务现在会在 holder 完成后先于下方旧任务执行；`promoteQueuedTasks`、`reviveStalledSession`、`enforceSingleHolder`、`activeTaskForSession` 均按 `state.tasks` 顺序选择。新增 `tests/front-insert-order.test.mjs`；仓库测试 3/3 文件通过。先前 0.4.6 已修复待复核任务抢占真实 holder 的优先级问题，本文件下方为 0.3.14 历史复核报告，保留作审计记录。
+> **当前版本增量（0.4.8，2026-12-31）**：修复任务弹窗默认折叠与多进程状态覆盖。首次显示已完成的子任务或待复核任务时默认展开，同时保留用户手动折叠状态；宿主 index.js 增加跨进程锁（`${dataFile}.lock`）、事务内重载磁盘最新状态与写回，两个 Host 实例交替创建/修改任务均不丢失，并保留损坏主档从 `.bak` 恢复的路径。新增 `tests/preview-default-expanded.test.mjs`、`tests/concurrent-state-merge.test.mjs`；仓库全部 5 个测试文件、共 5 项测试通过。0.4.7 已修复队列接续按列表顺序选择；本文件下方为 0.3.14 历史复核报告，保留作审计记录。
 
 - 插件：`task-window-popup`
 - 版本：`0.3.14`

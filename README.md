@@ -61,11 +61,12 @@
 
 - 子任务完成时只校验**证据非空**，不能验证证据是否真实或充分；关键结论仍需用户或独立验证器确认。
 - 待确认和待复核任务会跨轮保留，长期使用可能累积，需要在面板中处理或删除。
-- 多个 DSH Host 进程同时写入同一 profile 的数据目录时没有跨进程文件锁，可能发生后写覆盖。
+- 多窗口/多 Host 进程并发写入已通过跨进程锁与磁盘最新状态合并保护；同一 profile 的数据目录仍应放在支持原子重命名（rename）的本地文件系统上。
 - 自动续跑停止后的 `nextAction` 说明只对智能体可见，面板不渲染该原因。
 
 ## 验证
 
+- 0.4.8 修复两项问题：新出现的已完成/待复核任务首次显示即展开，同时记住用户的手动折叠；任务状态读写增加跨进程锁与写前最新状态合并，多窗口/多 Host 进程交替创建或修改任务不再互相覆盖，并保留损坏主档的 `.bak` 恢复路径。新增 `tests/preview-default-expanded.test.mjs`、`tests/concurrent-state-merge.test.mjs`，仓库全部 5 个测试文件通过。
 - 0.4.7 修复任务队列、自动接续与自状态选择以 `createdAt` 而非用户列表顺序排序的缺陷：前插到列表首位的新任务（创建时间更新）现在会在持有者完成后先于下方旧任务执行；`promoteQueuedTasks`、`reviveStalledSession`、`enforceSingleHolder`、`activeTaskForSession` 统一遵循 `state.tasks` 的当前列表顺序，仅用 `createdAt` 作为同一位置任务的并列 tiebreaker。新增 `tests/front-insert-order.test.mjs` 覆盖“第 9 任务先创建、第 1 任务后前插”的回归场景。
 - 0.4.6 修复 `activeTaskForSession` 的任务选择优先级：当当前会话仍有真实 holder（持有活动子任务、无子任务的手工 in_progress 任务或进行中的定时任务）时，旧的 `needs_review` / `reviewRequired` 任务不再抢占自状态提示或默认任务目标；只有没有任何 holder 时才回退展示待复核任务。新增 `tests/active-task-priority.test.mjs` 覆盖该优先级。
 - 0.4.5 为 npmjs 重新发布版本（0.4.4 发布后已撤回，npm 版本号不可复用），功能与 0.4.4 相同。

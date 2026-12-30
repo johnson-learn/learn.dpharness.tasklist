@@ -2565,11 +2565,12 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         const toExpand = []
         for (const task of tasks) {
-          const subtasks = Array.isArray(task.subtasks) ? task.subtasks : []
-          if (
-            !autoExpandedTasks.current.has(task.id) &&
-            subtasks.some((sub) => sub.status === 'in_progress')
-          ) {
+          // Every task starts expanded, including completed and needs_review
+          // tasks whose subtasks are all finished. The auto-expanded set is
+          // still recorded once so a manual collapse is never overridden by a
+          // later poll or re-render. A genuinely new task has a new id and
+          // therefore still opens automatically.
+          if (!autoExpandedTasks.current.has(task.id)) {
             autoExpandedTasks.current.add(task.id)
             toExpand.push(task.id)
           }

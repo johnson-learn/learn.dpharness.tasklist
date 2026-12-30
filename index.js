@@ -101,6 +101,154 @@ let dataDir = ''
 let dataFile = ''
 let legacyDataFile = join(homedir(), '.dsh', 'task-window-popup', 'tasks.json')
 let state = { version: STATE_VERSION, tasks: [], createKeys: {}, updatedAt: 0 }
+// A DSH desktop window is its own Host process. Several windows can therefore
+// have the same profile's tasks.json open at once. Every state transaction
+// takes this cross-process lock, reloads the newest on-disk snapshot, applies
+// its change and atomically writes it back. Without that, the last window to
+// save wins and every task created by another window disappears.
+let stateLockDepth = 0
+const stateLockWait = new Int32Array(new SharedArrayBuffer(4))
+const STATE_LOCK_TIMEOUT_MS = 8000
+const STATE_LOCK_STALE_MS = 30000
+
+function acquireStateLock() {
+  if (stateLockDepth > 0) {
+    stateLockDepth += 1
+    return
+  }
+  if (dataFile === '') throw new Error('Task state is not initialized.')
+  mkdirSync(dataDir, { recursive: true })
+  const lockPath = `${dataFile}.lock`
+  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS
+  let delay = 8
+  while (true) {
+    try {
+      writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: process.pid, createdAt: Date.now(), nonce: randomUUID() }),
+        { encoding: 'utf8', flag: 'wx' },
+      )
+      stateLockDepth = 1
+      return
+    } catch (error) {
+      if (!error || typeof error !== 'object' || error.code !== 'EEXIST') {
+        throw new Error(`Cannot acquire task state lock: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    let stale = false
+    try {
+      const raw = readFileSync(lockPath, 'utf8')
+      let info = null
+      try {
+        info = JSON.parse(raw)
+      } catch {
+        info = null
+      }
+      const created = info && Number(info.createdAt)
+      if (Number.isFinite(created) && Date.now() - created > STATE_LOCK_STALE_MS) stale = true
+      const pid = info && Number(info.pid)
+      if (!stale && Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+        try {
+          process.kill(pid, 0)
+        } catch (probe) {
+          if (probe && probe.code === 'ESRCH') stale = true
+        }
+      }
+      if (!stale && (!info || !Number.isFinite(created))) {
+        try {
+          if (Date.now() - statSync(lockPath).mtimeMs > STATE_LOCK_STALE_MS) stale = true
+        } catch {
+          // The holder may have released it between our reads; simply retry.
+        }
+      }
+    } catch (probe) {
+      if (probe && probe.code === 'ENOENT') continue
+    }
+    if (stale) {
+      try {
+        unlinkSync(lockPath)
+      } catch {
+        // Another waiter may already have recovered the stale lock.
+      }
+      continue
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for task state lock ${lockPath}`)
+    }
+    Atomics.wait(stateLockWait, 0, 0, delay)
+    delay = Math.min(delay * 2, 150)
+  }
+}
+
+function releaseStateLock() {
+  if (stateLockDepth <= 0) return
+  stateLockDepth -= 1
+  if (stateLockDepth > 0) return
+  try {
+    unlinkSync(`${dataFile}.lock`)
+  } catch (error) {
+    if (!error || typeof error !== 'object' || error.code !== 'ENOENT') {
+      console.error('[task-window-popup] failed to release task state lock:', error)
+    }
+  }
+}
+
+function adoptStateSettings() {
+  const persisted = normalizeSettings(state.settings, {
+    noticeMode,
+    noticeEvery,
+    normalEvery,
+    noticePreset,
+  })
+  noticeMode = persisted.noticeMode
+  noticeEvery = persisted.noticeEvery
+  normalEvery = persisted.normalEvery
+  noticePreset = persisted.noticePreset
+  state.settings = { ...persisted }
+}
+
+function refreshStateFromDiskLocked() {
+  if (loadError !== '') return false
+  const primary = readStateFile(dataFile)
+  if (primary.state !== null) {
+    state = primary.state
+    adoptStateSettings()
+    return true
+  }
+  if (primary.missing === true) return false
+  const loaded = loadState()
+  if (loaded.recoveredFrom !== '') {
+    state = loaded.state
+    adoptStateSettings()
+    recoveredFrom = loaded.recoveredFrom
+    recoveryNotice = loaded.error
+    loadError = ''
+    try {
+      saveState()
+      return true
+    } catch (error) {
+      loadError =
+        `${loaded.error}; recovered state could not be written: ` +
+        (error instanceof Error ? error.message : String(error))
+      return false
+    }
+  }
+  // Never replace healthy in-memory tasks with an unreadable file's empty
+  // fallback. Applying a mutation is refused until the corruption is repaired
+  // (initializeState has the same no-overwrite rule for a fresh startup).
+  loadError = loaded.error
+  return false
+}
+
+function withStateTransaction(fn) {
+  acquireStateLock()
+  try {
+    refreshStateFromDiskLocked()
+    return fn()
+  } finally {
+    releaseStateLock()
+  }
+}
 let loadError = ''
 // A migration or backup recovery is informational, not a failure: it must not
 // keep painting an error banner (or inject DATA WARNING) forever.
@@ -1239,6 +1387,10 @@ function continuationMessage(task, active) {
 // turn to close normally; calling `steer` puts a message on the next-step inbox,
 // so the loop runs another step inside the same turn.
 function maybeContinueTurn(agent, sessionId) {
+  return withStateTransaction(() => maybeContinueTurnLocked(agent, sessionId))
+}
+
+function maybeContinueTurnLocked(agent, sessionId) {
   if (!autoContinue) return false
   // Capability first. Resuming a task and starting its subtask BEFORE checking
   // that this agent can be steered left memory saying "in_progress" while the
@@ -1341,6 +1493,15 @@ function maybeContinueTurn(agent, sessionId) {
 function initializeState(config) {
   dataDir = resolveDataDir(config)
   dataFile = join(dataDir, 'tasks.json')
+  acquireStateLock()
+  try {
+    initializeStateLocked(config)
+  } finally {
+    releaseStateLock()
+  }
+}
+
+function initializeStateLocked(config) {
   const requestedMode =
     config !== null && config !== undefined && typeof config.noticeMode === 'string'
       ? config.noticeMode.trim().toLowerCase()
@@ -1407,6 +1568,16 @@ function initializeState(config) {
 }
 
 function saveState() {
+  if (stateLockDepth > 0) return saveStateUnlocked()
+  acquireStateLock()
+  try {
+    return saveStateUnlocked()
+  } finally {
+    releaseStateLock()
+  }
+}
+
+function saveStateUnlocked() {
   const temporary = `${dataFile}.tmp-${process.pid}-${Date.now()}`
   try {
     mkdirSync(dataDir, { recursive: true })
@@ -2012,6 +2183,10 @@ function activeTaskForSession(sessionId) {
 }
 
 function reconcileTurnEnd(sessionId, reasonKind) {
+  return withStateTransaction(() => reconcileTurnEndLocked(sessionId, reasonKind))
+}
+
+function reconcileTurnEndLocked(sessionId, reasonKind) {
   const normal = reasonKind === undefined || reasonKind === 'completed'
   let changed = false
   for (const task of state.tasks) {
@@ -2239,12 +2414,15 @@ async function refreshScheduledTitle(ctx, task) {
     const entry = await service.view({ id: task.scheduleId })
     if (entry === null || entry === undefined || typeof entry.title !== 'string') return
     const title = '定时任务：' + entry.title.trim()
-    if (title === '定时任务：' || task.title === title) return
-    const current = findTask(task.id)
-    if (current === undefined || current.occurrenceAt !== task.occurrenceAt) return
-    current.title = title
-    current.updatedAt = nowMs()
-    saveState()
+    if (title === '定时任务：') return
+    withStateTransaction(() => {
+      const current = findTask(task.id)
+      if (current === undefined || current.occurrenceAt !== task.occurrenceAt) return
+      if (current.title === title) return
+      current.title = title
+      current.updatedAt = nowMs()
+      saveState()
+    })
   } catch {
     // The schedule service is optional; keep the prompt-derived fallback title.
   }
@@ -2308,6 +2486,10 @@ function resetScheduledRun(task, occurrenceAt, title, now) {
 }
 
 function ensureScheduledTasks(sessionId, text, ctx, sourceKind) {
+  return withStateTransaction(() => ensureScheduledTasksLocked(sessionId, text, ctx, sourceKind))
+}
+
+function ensureScheduledTasksLocked(sessionId, text, ctx, sourceKind) {
   const reminders = parseScheduledReminders(text, sourceKind)
   if (reminders.length === 0) return
   let changed = false
@@ -2378,6 +2560,10 @@ function ensureScheduledTasks(sessionId, text, ctx, sourceKind) {
 }
 
 function snapshot(sessionId = '', options = {}) {
+  return withStateTransaction(() => snapshotLocked(sessionId, options))
+}
+
+function snapshotLocked(sessionId = '', options = {}) {
   const includeHistory = options.includeHistory !== false
   // Self-heal before reading: a stalled plan must not be reported as `pending`
   // to either the UI or the agent, or the agent reads "not started" and works
@@ -2429,6 +2615,10 @@ function fail(message, sessionId = '') {
 }
 
 function applyAction(action, raw) {
+  return withStateTransaction(() => applyActionLocked(action, raw))
+}
+
+function applyActionLocked(action, raw) {
   const payload = raw !== null && typeof raw === 'object' ? raw : {}
   const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : ''
   // Session isolation: every mutating action must name the session that owns the
@@ -3719,30 +3909,32 @@ async function handleStateResource(request) {
     return jsonResponse(403, { ok: false, message: 'Cross-site requests are refused.' })
   }
   const url = new URL(request.url, 'http://dsh.internal')
-  const sessionId = url.searchParams.get('sessionId') ?? ''
-  if (sessionId === '') {
+  return withStateTransaction(() => {
+    const sessionId = url.searchParams.get('sessionId') ?? ''
+    if (sessionId === '') {
+      return jsonResponse(200, {
+        ok: true,
+        tasks: [],
+        awaiting: [],
+        updatedAt: state.updatedAt,
+        loadError,
+        recoveryNotice,
+      })
+    }
+    const revision = url.searchParams.get('rev') ?? ''
+    if (revision !== '' && Number(revision) === state.updatedAt) {
+      return jsonResponse(200, {
+        ok: true,
+        unchanged: true,
+        updatedAt: state.updatedAt,
+        loadError,
+        recoveryNotice,
+      })
+    }
     return jsonResponse(200, {
-      ok: true,
-      tasks: [],
-      awaiting: [],
-      updatedAt: state.updatedAt,
-      loadError,
-      recoveryNotice,
+      ...snapshot(sessionId, { includeHistory: false }),
+      message: 'Task popup state.',
     })
-  }
-  const revision = url.searchParams.get('rev') ?? ''
-  if (revision !== '' && Number(revision) === state.updatedAt) {
-    return jsonResponse(200, {
-      ok: true,
-      unchanged: true,
-      updatedAt: state.updatedAt,
-      loadError,
-      recoveryNotice,
-    })
-  }
-  return jsonResponse(200, {
-    ...snapshot(sessionId, { includeHistory: false }),
-    message: 'Task popup state.',
   })
 }
 
@@ -3887,7 +4079,9 @@ export function apply(ctx, config = {}) {
   if (loadError === '') {
     // Materialize an empty state only when the existing source was healthy.
     try {
-      saveState()
+      withStateTransaction(() => {
+        if (loadError === '') saveState()
+      })
     } catch (error) {
       loadError = error instanceof Error ? error.message : String(error)
       console.error('[task-window-popup] initial save failed:', error)
@@ -3930,62 +4124,62 @@ export function apply(ctx, config = {}) {
           return
         }
         if (type !== 'turn/start') return
-        lastTouchedTask.delete(sessionId)
-        // The continuation budget is per turn: a new request deserves its own
-        // eight steps, otherwise the second request in a session inherits an
-        // exhausted counter and stops driving immediately.
-        autoContinueCount.delete(sessionId)
-        const before = state.tasks.length
-        let keepChanged = false
-        const dropped = []
-        // The window is the record of the whole request. While any task of this
-        // session still has unfinished work, its finished siblings stay visible:
-        // dropping them mid-request made a fresh subtask look like a new task and
-        // hid the context the user had just built up.
-        const sessionHasUnfinished = state.tasks.some(
-          (task) => task.sessionId === sessionId && hasUnfinishedWork(task),
-        )
-        state.tasks = state.tasks.filter(
-          (task) => {
-            if (task.sessionId !== sessionId) return true
-            if (task.confirmation !== null && task.confirmation.keepForOneTurn === true) {
-              task.confirmation.keepForOneTurn = false
-              keepChanged = true
-              return true
+        try {
+          withStateTransaction(() => {
+            lastTouchedTask.delete(sessionId)
+            // The continuation budget is per turn: a new request deserves its own
+            // eight steps, otherwise the second request in a session inherits an
+            // exhausted counter and stops driving immediately.
+            autoContinueCount.delete(sessionId)
+            const before = state.tasks.length
+            let keepChanged = false
+            const dropped = []
+            // The window is the record of the whole request. While any task of this
+            // session still has unfinished work, its finished siblings stay visible:
+            // dropping them mid-request made a fresh subtask look like a new task and
+            // hid the context the user had just built up.
+            const sessionHasUnfinished = state.tasks.some(
+              (task) => task.sessionId === sessionId && hasUnfinishedWork(task),
+            )
+            state.tasks = state.tasks.filter(
+              (task) => {
+                if (task.sessionId !== sessionId) return true
+                if (task.confirmation !== null && task.confirmation.keepForOneTurn === true) {
+                  task.confirmation.keepForOneTurn = false
+                  keepChanged = true
+                  return true
+                }
+                const keep = retainAcrossTurns(task, sessionHasUnfinished)
+                if (!keep) dropped.push(task.id)
+                return keep
+              },
+            )
+            // A retained task with pending subtasks but nothing running would leave
+            // the agent with no current step, so hand it the next one explicitly.
+            // The auto-continue cap is per turn: a task the window stopped driving on
+            // an earlier turn must not keep claiming that stop on this one.
+            for (const task of state.tasks) {
+              if (task.sessionId !== sessionId) continue
+              if (task.nextAction === AUTO_CONTINUE_LIMIT_TEXT) {
+                task.nextAction = ''
+                keepChanged = true
+              }
             }
-            const keep = retainAcrossTurns(task, sessionHasUnfinished)
-            if (!keep) dropped.push(task.id)
-            return keep
-          },
-        )
-        // A retained task with pending subtasks but nothing running would leave
-        // the agent with no current step, so hand it the next one explicitly.
-        // The auto-continue cap is per turn: a task the window stopped driving on
-        // an earlier turn must not keep claiming that stop on this one.
-        for (const task of state.tasks) {
-          if (task.sessionId !== sessionId) continue
-          if (task.nextAction === AUTO_CONTINUE_LIMIT_TEXT) {
-            task.nextAction = ''
-            keepChanged = true
-          }
-        }
-        for (const task of state.tasks) {
-          if (task.sessionId !== sessionId) continue
-          if (task.status !== 'in_progress') continue
-          if (activeSubtask(task) !== undefined) continue
-          if (ensureActiveSubtask(task) !== null) keepChanged = true
-        }
-        // Reclaimed tasks must not leave notice-throttle entries behind.
-        for (const id of dropped) lastNotice.delete(id)
-        // A new turn is the reset point for the whole session, so a queue whose
-        // holder is gone resumes here even if nothing else changed this turn.
-        if (promoteQueuedTasks()) keepChanged = true
-        if (state.tasks.length !== before || keepChanged) {
-          try {
-            saveState()
-          } catch (error) {
-            console.error('[task-window-popup] turn-start reset failed:', error)
-          }
+            for (const task of state.tasks) {
+              if (task.sessionId !== sessionId) continue
+              if (task.status !== 'in_progress') continue
+              if (activeSubtask(task) !== undefined) continue
+              if (ensureActiveSubtask(task) !== null) keepChanged = true
+            }
+            // Reclaimed tasks must not leave notice-throttle entries behind.
+            for (const id of dropped) lastNotice.delete(id)
+            // A new turn is the reset point for the whole session, so a queue whose
+            // holder is gone resumes here even if nothing else changed this turn.
+            if (promoteQueuedTasks()) keepChanged = true
+            if (state.tasks.length !== before || keepChanged) saveState()
+          })
+        } catch (error) {
+          console.error('[task-window-popup] turn-start reset failed:', error)
         }
       }),
     'task-window-popup: finalize at turn end and reset at turn start',
@@ -3997,18 +4191,20 @@ export function apply(ctx, config = {}) {
         const session = payload && payload.session ? payload.session : payload
         const sessionId = session && typeof session.id === 'string' ? session.id : ''
         if (sessionId === '') return
-        lastTouchedTask.delete(sessionId)
-        const before = state.tasks.length
-        for (const task of state.tasks) {
-          if (task.sessionId === sessionId) lastNotice.delete(task.id)
-        }
-        state.tasks = state.tasks.filter((task) => task.sessionId !== sessionId)
-        if (state.tasks.length !== before) {
-          try {
-            saveState()
-          } catch (error) {
-            console.error('[task-window-popup] session cleanup failed:', error)
-          }
+        try {
+          withStateTransaction(() => {
+            lastTouchedTask.delete(sessionId)
+            const before = state.tasks.length
+            for (const task of state.tasks) {
+              if (task.sessionId === sessionId) lastNotice.delete(task.id)
+            }
+            state.tasks = state.tasks.filter((task) => task.sessionId !== sessionId)
+            if (state.tasks.length !== before) {
+              saveState()
+            }
+          })
+        } catch (error) {
+          console.error('[task-window-popup] session cleanup failed:', error)
         }
       }),
     'task-window-popup: drop tasks for a disposed session',
@@ -4024,19 +4220,23 @@ export function apply(ctx, config = {}) {
           }
           const sessionId = typeof exec.agent.id === 'string' ? exec.agent.id : ''
           if (sessionId === '') return downstream
-          const task = activeTaskForSession(sessionId)
-          if (task === undefined) return downstream
-          const active = activeSubtask(task)
-          if (
-            active === undefined &&
-            !isPlanlessHolder(task) &&
-            task.kind !== 'scheduled' &&
-            task.reviewRequired !== true &&
-            task.status !== 'needs_review'
-          ) return downstream
-          task.callsSinceCheck = Math.min((Number(task.callsSinceCheck) || 0) + 1, 999)
-          if (!shouldInjectNotice(task, active)) return downstream
-          const notice = selfStateNotice(task, active)
+          const notice = withStateTransaction(() => {
+            const task = activeTaskForSession(sessionId)
+            if (task === undefined) return null
+            const active = activeSubtask(task)
+            if (
+              active === undefined &&
+              !isPlanlessHolder(task) &&
+              task.kind !== 'scheduled' &&
+              task.reviewRequired !== true &&
+              task.status !== 'needs_review'
+            ) return null
+            task.callsSinceCheck = Math.min((Number(task.callsSinceCheck) || 0) + 1, 999)
+            saveState()
+            if (!shouldInjectNotice(task, active)) return null
+            return selfStateNotice(task, active)
+          })
+          if (notice === null) return downstream
           return {
             ...downstream,
             additionalContexts: [notice, ...(downstream.additionalContexts ?? [])],
