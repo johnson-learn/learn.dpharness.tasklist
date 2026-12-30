@@ -138,3 +138,111 @@ jobs:
           version=$(node -p "require('/tmp/stage/pkg/package.json').version")
           npm view "@johnson-learn/dsh-task-window-popup@${version}" version \
             --registry https://npm.pkg.github.com
+
+      # The registry is the only place a consumer actually gets bytes from, so
+      # prove those bytes are the tag's bytes rather than trusting the pack log.
+      # The staging copy in /tmp/stage/pkg is NOT used as the reference: the tag
+      # checkout is, so a drifting staging step cannot hide itself.
+      - name: Assert the published tarball is byte-identical to the tag
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_ROOT: ${{ github.workspace }}
+        run: |
+          set -eu
+          version=$(node -p "require('/tmp/stage/pkg/package.json').version")
+          rm -rf /tmp/published && mkdir -p /tmp/published
+          cd /tmp/published
+          npm pack "@johnson-learn/dsh-task-window-popup@${version}" \
+            --registry https://npm.pkg.github.com >/dev/null 2>&1
+          tarball=$(ls ./*.tgz)
+          echo "downloaded: $tarball ($(wc -c < "$tarball") bytes)"
+          tar -xzf "$tarball"
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            import crypto from "node:crypto";
+
+            const pkgRoot = "/tmp/published/package";
+            const tagRoot = process.env.TAG_ROOT;
+            const read = (p) => fs.readFileSync(p);
+            const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
+
+            const walk = (dir, base = "") => {
+              const out = [];
+              for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+                const rel = base === "" ? e.name : base + "/" + e.name;
+                if (e.isDirectory()) out.push(...walk(path.join(dir, e.name), rel));
+                else out.push(rel);
+              }
+              return out.sort();
+            };
+
+            const published = walk(pkgRoot);
+            console.log("published members (" + published.length + "):");
+            for (const rel of published) console.log("  " + rel);
+
+            // package.json is the one member the staging step is allowed to
+            // rewrite; compare it structurally against the allowed keys only.
+            const allowed = new Set(["name", "private", "publishConfig"]);
+            const a = JSON.parse(read(path.join(tagRoot, "package.json")).toString("utf8"));
+            const b = JSON.parse(read(path.join(pkgRoot, "package.json")).toString("utf8"));
+            const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+            const unexpected = [...keys].filter(
+              (k) => !allowed.has(k) && JSON.stringify(a[k]) !== JSON.stringify(b[k]),
+            );
+            if (unexpected.length > 0) {
+              console.error("::error::published manifest changed: " + unexpected.join(", "));
+              process.exit(1);
+            }
+            if (b.name !== "@johnson-learn/dsh-task-window-popup") {
+              console.error("::error::published name is wrong: " + b.name);
+              process.exit(1);
+            }
+            if ("private" in b) {
+              console.error("::error::published manifest is still private");
+              process.exit(1);
+            }
+            if (b.version !== a.version) {
+              console.error("::error::published version differs from the tag");
+              process.exit(1);
+            }
+            console.log("published manifest differs from the tag only in name/private/publishConfig");
+
+            // Every other member must match the tag byte for byte.
+            const expected = published.filter((rel) => rel !== "package.json");
+            let mismatched = 0;
+            for (const rel of expected) {
+              const tagFile = path.join(tagRoot, rel);
+              if (!fs.existsSync(tagFile)) {
+                console.error("::error::published member absent from the tag: " + rel);
+                mismatched += 1;
+                continue;
+              }
+              const ph = sha(read(path.join(pkgRoot, rel)));
+              const th = sha(read(tagFile));
+              const ok = ph === th;
+              if (!ok) mismatched += 1;
+              console.log(
+                (ok ? "OK   " : "DIFF ") + rel + "\n       published " + ph + "\n       tag       " + th,
+              );
+            }
+
+            const tagMembers = walk(tagRoot).filter((rel) =>
+              !rel.startsWith(".git/") &&
+              !rel.startsWith(".github/") &&
+              !rel.endsWith(".zip") &&
+              !rel.endsWith(".sha256"),
+            );
+            const shipped = new Set(published);
+            const missing = tagMembers.filter((rel) => !shipped.has(rel));
+            if (missing.length > 0) {
+              console.log("present in the tag but not published (expected for unlisted files):");
+              for (const rel of missing) console.log("  " + rel);
+            }
+
+            if (mismatched > 0) {
+              console.error("::error::" + mismatched + " published member(s) differ from the tag");
+              process.exit(1);
+            }
+            console.log("all " + expected.length + " published members are byte-identical to the tag");
+          '
