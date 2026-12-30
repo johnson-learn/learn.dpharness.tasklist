@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-window-popup",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "type": "module",
   "license": "MIT",
   "author": "johnson-learn",
@@ -39,6 +39,7 @@
     "locale/*.json",
     "README.md",
     "docs",
+    "screenshots.json",
     "LICENSE",
     "icon.svg"
   ],
