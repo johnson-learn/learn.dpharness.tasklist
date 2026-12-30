@@ -97,14 +97,17 @@ try {
     subtasks: [{ title: 'A2 的子任务', doneWhen: '完成 A2' }],
   })
   assert.ok(a2.createdTaskId)
+  assert.equal(a2.createdTaskId, a.createdTaskId, 'window A reuses its unique session table')
+  assert.equal(a2.tasks.length, 1, 'window A must not create a second competing root')
   const titlesAfterA2 = readDisk().tasks.map((task) => task.title)
   assert.ok(titlesAfterA2.includes('TASK_A_UPDATED_BY_WINDOW_A'))
   assert.ok(titlesAfterA2.includes('TASK_B_UPDATED_BY_WINDOW_B'))
-  assert.ok(titlesAfterA2.includes('SECOND_TASK_CREATED_IN_WINDOW_A'))
+  assert.equal(titlesAfterA2.includes('SECOND_TASK_CREATED_IN_WINDOW_A'), false, 'an unfinished plan keeps its title while merging new work')
+  assert.ok(readDisk().tasks.find((task) => task.id === a.createdTaskId).subtasks.some((item) => item.title === 'A2 的子任务'))
 
   const listA = (await windowA.call({ action: 'list' })).tasks.map((task) => task.title)
   assert.ok(listA.includes('TASK_A_UPDATED_BY_WINDOW_A'))
-  assert.ok(listA.includes('SECOND_TASK_CREATED_IN_WINDOW_A'))
+  assert.equal(listA.includes('SECOND_TASK_CREATED_IN_WINDOW_A'), false)
   const listB = (await windowB.call({ action: 'list' })).tasks.map((task) => task.title)
   assert.ok(listB.includes('TASK_B_UPDATED_BY_WINDOW_B'))
 

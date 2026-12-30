@@ -136,11 +136,16 @@ async function fresh() {
     title: '第二个请求',
     subtasks: [{ title: '独立步骤', doneWhen: '完成' }],
   });
-  assert.notEqual(second.createdTaskId, draft.id);
-  assert.equal(second.tasks.length, 2, 'after a claim, another create must make a new task');
-  assert.equal(second.tasks.find((item) => item.id === draft.id).title, '修复登录问题');
-  assert.equal(second.tasks.find((item) => item.id === second.createdTaskId).status, 'pending');
-  console.log('PASS | ordinary message opens draft, create claims same id without duplicate');
+  assert.equal(second.createdTaskId, draft.id, 'a later create must reuse the unique session table');
+  assert.equal(second.tasks.length, 1, 'a second root must never be created in the same session');
+  assert.equal(second.tasks[0].title, '修复登录问题', 'an unfinished plan keeps its original title');
+  assert.deepEqual(
+    second.tasks[0].subtasks.map((item) => item.title),
+    ['复现登录失败', '修复登录逻辑', '回归验证', '独立步骤'],
+    'only genuinely new subtasks are appended to the unfinished table',
+  );
+  assert.equal(second.tasks[0].subtasks.filter((item) => item.status === 'in_progress').length, 1);
+  console.log('PASS | ordinary message opens draft, create claims same id without duplicate and later create merges');
 }
 
 // 2. Direct authoring with add_subtask / update_task consumes the draft too;
@@ -165,12 +170,12 @@ async function fresh() {
     title: '另一个任务',
     subtasks: [{ title: '后续工作', doneWhen: '完成后续工作' }],
   });
-  assert.equal(created.tasks.length, 2);
-  const kept = created.tasks.find((item) => item.id === draft.id);
+  assert.equal(created.tasks.length, 1, 'authored work still lives in the single session table');
+  assert.equal(created.createdTaskId, draft.id);
+  const kept = created.tasks[0];
   assert.equal(kept.title, '整理发布说明');
-  assert.equal(kept.subtasks.length, 1);
+  assert.deepEqual(kept.subtasks.map((item) => item.title), ['收集变更', '后续工作']);
   assert.equal(kept.autoDraft, false);
-  assert.notEqual(created.createdTaskId, draft.id);
 
   const t2 = await fresh();
   t2.userMessage('原始标题');
@@ -181,8 +186,9 @@ async function fresh() {
     title: '全新任务',
     subtasks: [{ title: '步骤', doneWhen: '可验收' }],
   });
-  assert.equal(created2.tasks.length, 2);
-  assert.equal(created2.tasks.find((item) => item.id === draft2.id).title, '用户手动改过的标题');
+  assert.equal(created2.tasks.length, 1);
+  assert.equal(created2.createdTaskId, draft2.id);
+  assert.equal(created2.tasks[0].title, '用户手动改过的标题', 'manual title edits are never overwritten');
   console.log('PASS | add_subtask and update_task claim draft before any create');
 }
 
@@ -212,8 +218,9 @@ async function fresh() {
   console.log('PASS | draft sources exclude internal notices and scheduled tasks');
 }
 
-// 4. A new prompt while another task owns the step creates a queued draft, and
-// create(taskId) claims that queued draft without disturbing the holder.
+// 4. A new prompt while the same table still owns the step is represented by a
+// provisional row INSIDE that table (never a second competing task), and create
+// claims the table without disturbing the running step.
 {
   const t = await fresh();
   const old = await t.call({
@@ -224,10 +231,14 @@ async function fresh() {
   const oldTask = old.tasks[0];
   t.userMessage('新的请求需要排队');
   let tasks = (await t.call({ action: 'list' })).tasks;
-  const draft = tasks.find((item) => item.autoDraft === true);
-  assert.ok(draft);
-  assert.equal(draft.status, 'pending', 'queued draft must not start a second parallel step');
-  assert.equal(tasks.find((item) => item.id === oldTask.id).status, 'in_progress');
+  assert.equal(tasks.length, 1, 'a follow-up prompt never creates a second root task');
+  const table = tasks[0];
+  assert.equal(table.id, oldTask.id);
+  assert.equal(table.status, 'in_progress');
+  assert.equal(table.subtasks.length, 2, 'follow-up is queued as one provisional row in the same table');
+  assert.equal(table.subtasks[0].status, 'in_progress', 'existing running step is never disturbed');
+  assert.equal(table.subtasks[1].status, 'pending');
+  assert.equal(table.subtasks[1].provisional, true);
 
   await t.call({
     action: 'check',
@@ -237,19 +248,24 @@ async function fresh() {
     evidence: '旧步骤已完成',
   });
   tasks = (await t.call({ action: 'list' })).tasks;
-  assert.equal(tasks.find((item) => item.id === draft.id).status, 'in_progress', 'queued draft starts when the holder completes');
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].subtasks[1].status, 'in_progress', 'provisional follow-up starts after the previous step completes');
 
   const claimed = await t.call({
     action: 'create',
-    taskId: draft.id,
+    taskId: oldTask.id,
     title: '新的请求',
     subtasks: [{ title: '新步骤', doneWhen: '完成新步骤' }],
   });
-  assert.equal(claimed.tasks.length, 2);
-  assert.equal(claimed.tasks.find((item) => item.id === draft.id).title, '新的请求');
-  assert.equal(claimed.tasks.find((item) => item.id === draft.id).status, 'in_progress');
-  assert.equal(claimed.tasks.find((item) => item.id === oldTask.id).status, 'completed');
-  console.log('PASS | queued draft respects single holder and is claimed in place');
+  assert.equal(claimed.tasks.length, 1);
+  assert.equal(claimed.createdTaskId, oldTask.id);
+  assert.equal(claimed.tasks[0].title, '新的请求');
+  assert.equal(claimed.tasks[0].status, 'in_progress');
+  assert.deepEqual(claimed.tasks[0].subtasks.map((item) => item.title), ['旧步骤', '新步骤']);
+  assert.equal(claimed.tasks[0].subtasks[0].status, 'completed');
+  assert.equal(claimed.tasks[0].subtasks[1].status, 'in_progress');
+  assert.equal(claimed.tasks[0].subtasks.some((item) => item.provisional === true), false);
+  console.log('PASS | follow-up queues inside the single table and create claims it in place');
 }
 
 // 5. Unclaimed normal-turn draft is cancelled and dropped at the next turn,
@@ -268,11 +284,12 @@ async function fresh() {
   t.userMessage('第二轮的新问题');
   t.turnStart();
   tasks = (await t.call({ action: 'list' })).tasks;
-  assert.equal(tasks.length, 1, 'old cancelled draft is pruned when the next turn starts');
+  assert.equal(tasks.length, 1, 'the cancelled draft is revived in the unique session table');
   const second = tasks[0];
   assert.equal(second.autoDraft, true);
-  assert.notEqual(second.id, first.id);
+  assert.equal(second.id, first.id, 'even a cancelled unclaimed draft keeps the session table id');
   assert.equal(second.status, 'in_progress');
+  assert.equal(second.title, '第二轮的新问题');
 
   t.turnEnd('interrupted');
   tasks = (await t.call({ action: 'list' })).tasks;
@@ -292,7 +309,7 @@ async function fresh() {
   });
   assert.equal(claim.createdTaskId, second.id);
   assert.equal(claim.tasks.length, 1);
-  console.log('PASS | unclaimed draft lifecycle: cancel, prune, reuse after interruption');
+  console.log('PASS | unclaimed draft lifecycle: cancel, revive same table id, reuse after interruption');
 }
 
 // 6. The system prompt and tool description teach the claim protocol.
@@ -303,7 +320,7 @@ async function fresh() {
   const source = fs.readFileSync(PLUGIN, 'utf8');
   assert.match(source, /autoDraft: true/u);
   assert.match(source, /pass its `taskId` when available/u);
-  assert.match(source, /never create a second task for the same request/u);
+  assert.match(source, /NEVER create a second task for the same session/u);
   console.log('PASS | prompt protocol documents claiming the auto-draft');
 }
 

@@ -107,9 +107,107 @@ let state = { version: STATE_VERSION, tasks: [], createKeys: {}, updatedAt: 0 }
 // its change and atomically writes it back. Without that, the last window to
 // save wins and every task created by another window disappears.
 let stateLockDepth = 0
+let stateLockToken = ''
 const stateLockWait = new Int32Array(new SharedArrayBuffer(4))
 const STATE_LOCK_TIMEOUT_MS = 8000
 const STATE_LOCK_STALE_MS = 30000
+const STATE_LOCK_RECLAIM_STALE_MS = 5000
+
+function inspectStateLock(lockPath) {
+  let raw
+  try {
+    raw = readFileSync(lockPath, 'utf8')
+  } catch (error) {
+    if (error && typeof error === 'object' && error.code === 'ENOENT') return null
+    return { info: null, mtimeMs: Date.now() }
+  }
+  let info = null
+  try {
+    info = JSON.parse(raw)
+  } catch {
+    info = null
+  }
+  let mtimeMs = 0
+  try {
+    mtimeMs = statSync(lockPath).mtimeMs
+  } catch {
+    // The holder may have released it between our reads; the caller retries.
+  }
+  return { info, mtimeMs }
+}
+
+function isStaleStateLock(record, staleMs = STATE_LOCK_STALE_MS) {
+  if (!record) return false
+  const info = record.info
+  const created = info && Number(info.createdAt)
+  const now = Date.now()
+  const pid = info && Number(info.pid)
+  if (Number.isInteger(pid) && pid > 0) {
+    if (pid === process.pid) return stateLockDepth === 0
+    try {
+      process.kill(pid, 0)
+      // A live process may pause for longer than the stale lease during a GC
+      // or debugger stop. Reclaiming its lock would let it later unlink a new
+      // holder's lock, so liveness is authoritative over wall-clock age.
+      return false
+    } catch (probe) {
+      if (probe && probe.code === 'ESRCH') return true
+      // EPERM means the process exists but belongs to someone else.
+      return false
+    }
+  }
+  if (Number.isFinite(created) && now - created > staleMs) return true
+  if ((!info || !Number.isFinite(created)) && record.mtimeMs > 0) {
+    return now - record.mtimeMs > staleMs
+  }
+  return false
+}
+
+// Never unlink a stale main lock directly from every waiter: waiter C can
+// observe A's dead lock, waiter B can replace it with a live lock, and C's
+// delayed unlink then deletes B's lock. A short-lived reclaim gate lets only
+// one waiter delete, and only after rechecking the current lock under the gate.
+function tryReclaimStaleStateLock(lockPath) {
+  const gatePath = `${lockPath}.reclaim`
+  const nonce = randomUUID()
+  try {
+    writeFileSync(
+      gatePath,
+      JSON.stringify({ pid: process.pid, createdAt: Date.now(), nonce }),
+      { encoding: 'utf8', flag: 'wx' },
+    )
+  } catch (error) {
+    if (!error || typeof error !== 'object' || error.code !== 'EEXIST') return
+    const gate = inspectStateLock(gatePath)
+    if (gate && isStaleStateLock(gate, STATE_LOCK_RECLAIM_STALE_MS)) {
+      try {
+        unlinkSync(gatePath)
+      } catch {
+        // Another waiter recovered the gate or the owner released it.
+      }
+    }
+    return
+  }
+  try {
+    const current = inspectStateLock(lockPath)
+    if (current && isStaleStateLock(current)) {
+      try {
+        unlinkSync(lockPath)
+      } catch {
+        // Another holder may already have released it.
+      }
+    }
+  } finally {
+    const gate = inspectStateLock(gatePath)
+    if (gate && gate.info && gate.info.nonce === nonce) {
+      try {
+        unlinkSync(gatePath)
+      } catch {
+        // It can only be removed by a stale-gate recovery after the lease.
+      }
+    }
+  }
+}
 
 function acquireStateLock() {
   if (stateLockDepth > 0) {
@@ -123,11 +221,13 @@ function acquireStateLock() {
   let delay = 8
   while (true) {
     try {
+      const nonce = randomUUID()
       writeFileSync(
         lockPath,
-        JSON.stringify({ pid: process.pid, createdAt: Date.now(), nonce: randomUUID() }),
+        JSON.stringify({ pid: process.pid, createdAt: Date.now(), nonce }),
         { encoding: 'utf8', flag: 'wx' },
       )
+      stateLockToken = nonce
       stateLockDepth = 1
       return
     } catch (error) {
@@ -135,41 +235,10 @@ function acquireStateLock() {
         throw new Error(`Cannot acquire task state lock: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    let stale = false
-    try {
-      const raw = readFileSync(lockPath, 'utf8')
-      let info = null
-      try {
-        info = JSON.parse(raw)
-      } catch {
-        info = null
-      }
-      const created = info && Number(info.createdAt)
-      if (Number.isFinite(created) && Date.now() - created > STATE_LOCK_STALE_MS) stale = true
-      const pid = info && Number(info.pid)
-      if (!stale && Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
-        try {
-          process.kill(pid, 0)
-        } catch (probe) {
-          if (probe && probe.code === 'ESRCH') stale = true
-        }
-      }
-      if (!stale && (!info || !Number.isFinite(created))) {
-        try {
-          if (Date.now() - statSync(lockPath).mtimeMs > STATE_LOCK_STALE_MS) stale = true
-        } catch {
-          // The holder may have released it between our reads; simply retry.
-        }
-      }
-    } catch (probe) {
-      if (probe && probe.code === 'ENOENT') continue
-    }
-    if (stale) {
-      try {
-        unlinkSync(lockPath)
-      } catch {
-        // Another waiter may already have recovered the stale lock.
-      }
+    const record = inspectStateLock(lockPath)
+    if (record === null) continue
+    if (isStaleStateLock(record)) {
+      tryReclaimStaleStateLock(lockPath)
       continue
     }
     if (Date.now() >= deadline) {
@@ -184,8 +253,14 @@ function releaseStateLock() {
   if (stateLockDepth <= 0) return
   stateLockDepth -= 1
   if (stateLockDepth > 0) return
+  const nonce = stateLockToken
+  stateLockToken = ''
+  if (nonce === '') return
   try {
-    unlinkSync(`${dataFile}.lock`)
+    const lockPath = `${dataFile}.lock`
+    const record = inspectStateLock(lockPath)
+    if (!record || !record.info || record.info.nonce !== nonce) return
+    unlinkSync(lockPath)
   } catch (error) {
     if (!error || typeof error !== 'object' || error.code !== 'ENOENT') {
       console.error('[task-window-popup] failed to release task state lock:', error)
@@ -240,10 +315,13 @@ function refreshStateFromDiskLocked() {
   return false
 }
 
-function withStateTransaction(fn) {
+function withStateTransaction(fn, { allowUnavailable = false } = {}) {
   acquireStateLock()
   try {
-    refreshStateFromDiskLocked()
+    const refreshed = refreshStateFromDiskLocked()
+    if (!refreshed && loadError !== '' && !allowUnavailable) {
+      throw new Error(`Task data is unavailable; refusing to use stale state. ${loadError}`)
+    }
     return fn()
   } finally {
     releaseStateLock()
@@ -531,6 +609,10 @@ function normalizeTask(raw) {
             done: subStatus === 'completed',
             evidence: typeof sub.evidence === 'string' ? sub.evidence.trim() : '',
             autoFinalized: sub.autoFinalized === true,
+            // A follow-up prompt adds one placeholder row to the unique table
+            // until the model either claims it with create or authors a real
+            // subtask. It is internal bookkeeping, not user work.
+            provisional: sub.provisional === true,
             updatedAt: Number.isFinite(Number(sub.updatedAt)) ? Number(sub.updatedAt) : updatedAt,
           }
           // Assign rather than declare with `undefined`: a present-but-undefined
@@ -638,6 +720,16 @@ function normalizeTask(raw) {
     // duplicate. Old records default to an ordinary authored task.
     autoDraft: raw.autoDraft === true,
     autoDraftMessageId: typeof raw.autoDraftMessageId === 'string' ? raw.autoDraftMessageId : '',
+    // Last genuine user message that opened or extended this table. Unlike
+    // autoDraftMessageId this survives claiming the draft, so a duplicate
+    // delivery/retry of the same message can never queue a provisional row
+    // after the model already created the plan.
+    lastUserMessageId:
+      typeof raw.lastUserMessageId === 'string' && raw.lastUserMessageId !== ''
+        ? raw.lastUserMessageId
+        : typeof raw.autoDraftMessageId === 'string'
+          ? raw.autoDraftMessageId
+          : '',
     callsSinceCheck: Number.isFinite(Number(raw.callsSinceCheck)) && Number(raw.callsSinceCheck) >= 0
       ? Math.floor(Number(raw.callsSinceCheck))
       : 0,
@@ -1192,17 +1284,137 @@ function compactCreateKeys(liveTaskIds) {
   return changed
 }
 
+// A conversation owns exactly ONE manual task table. Older releases allowed
+// several manual roots in the same session (a current task, queued tasks and
+// abandoned drafts). Fold them into the primary root on load so upgrading can
+// never leave the old/new-task race in place. Scheduled tasks are independent
+// automation records keyed by scheduleId and keep their own lifecycle.
+function collapseSessionTaskTables(tasks) {
+  const bySession = new Map()
+  const kept = []
+  const redirect = new Map()
+  for (const task of tasks) {
+    if (task && task.kind === 'manual' && typeof task.sessionId === 'string' && task.sessionId !== '') {
+      const list = bySession.get(task.sessionId) || []
+      list.push(task)
+      bySession.set(task.sessionId, list)
+    } else {
+      kept.push(task)
+    }
+  }
+  let changed = false
+  for (const list of bySession.values()) {
+    if (list.length === 1) {
+      const only = list[0]
+      const open = only.subtasks.some((sub) => sub.status === 'pending' || sub.status === 'in_progress')
+      if (only.parked === true || (only.status === 'pending' && (open || only.subtasks.length === 0))) {
+        only.parked = false
+        only.status = 'in_progress'
+        enforceSingleActiveSubtask(only)
+        if (open && !only.subtasks.some((sub) => sub.status === 'in_progress')) {
+          const next = only.subtasks.find((sub) => sub.status === 'pending')
+          if (next !== undefined) {
+            next.status = 'in_progress'
+            next.done = false
+            next.autoFinalized = false
+            next.updatedAt = nowMs()
+          }
+        }
+        changed = true
+      }
+      kept.push(only)
+      continue
+    }
+    changed = true
+    const primary =
+      list.find((task) => task.parked !== true && task.status === 'in_progress' && taskHoldsStep(task)) ||
+      list.find((task) => task.status !== 'cancelled' && hasUnfinishedWork(task)) ||
+      list[list.length - 1]
+    for (const secondary of list) {
+      if (secondary === primary) continue
+      redirect.set(secondary.id, primary.id)
+      const known = new Set(primary.subtasks.map((sub) => sub.id))
+      for (const sub of secondary.subtasks) {
+        if (!known.has(sub.id)) {
+          primary.subtasks.push(sub)
+          known.add(sub.id)
+        }
+      }
+      // A planless draft represented a request that had not been broken into
+      // subtasks yet. Keep that request in the single table as its first
+      // pending row rather than silently discarding it during migration.
+      if (secondary.autoDraft === true && secondary.subtasks.length === 0 && secondary.title) {
+        primary.subtasks.push({
+          id: newId('sub'),
+          title: secondary.title,
+          doneWhen: `完成本次用户请求：${secondary.title}`,
+          status: 'pending',
+          done: false,
+          evidence: '',
+          autoFinalized: false,
+          provisional: true,
+          updatedAt: nowMs(),
+        })
+      }
+      primary.reviewRequired = primary.reviewRequired === true || secondary.reviewRequired === true
+      primary.requiresConfirmation = primary.requiresConfirmation === true || secondary.requiresConfirmation === true
+      if (primary.confirmation === null && secondary.confirmation !== null) {
+        primary.confirmation = secondary.confirmation
+      }
+      if (Number(secondary.createdAt) < Number(primary.createdAt)) primary.createdAt = secondary.createdAt
+      primary.updatedAt = Math.max(Number(primary.updatedAt) || 0, Number(secondary.updatedAt) || 0)
+    }
+    primary.parked = false
+    const latestMessageId = [...list]
+      .reverse()
+      .map((task) => task.lastUserMessageId || task.autoDraftMessageId || '')
+      .find((value) => value !== '')
+    if (latestMessageId !== undefined) primary.lastUserMessageId = latestMessageId
+    if (primary.subtasks.length > 0) {
+      primary.autoDraft = false
+      primary.autoDraftMessageId = ''
+    }
+    const hasOpen = primary.subtasks.some((sub) => sub.status === 'pending' || sub.status === 'in_progress')
+    if (hasOpen) {
+      if (primary.status === 'cancelled' || primary.status === 'completed' || primary.status === 'pending') {
+        primary.status = 'in_progress'
+      }
+      enforceSingleActiveSubtask(primary)
+      if (!primary.subtasks.some((sub) => sub.status === 'in_progress')) {
+        const next = primary.subtasks.find((sub) => sub.status === 'pending')
+        if (next !== undefined) {
+          next.status = 'in_progress'
+          next.done = false
+          next.autoFinalized = false
+          next.updatedAt = nowMs()
+        }
+      }
+    }
+    applyDerivedStatus(primary)
+    kept.push(primary)
+  }
+  return { tasks: kept, changed, redirect }
+}
+
 function readStateFile(file) {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'))
     if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.tasks)) {
       throw new Error('tasks.json must contain a tasks array')
     }
+    const normalized = parsed.tasks.map(normalizeTask).filter(Boolean)
+    const collapsed = collapseSessionTaskTables(normalized)
+    const createKeys = normalizeCreateKeysWithLegacy(parsed.createKeys, parsed.createLog)
+    for (const record of Object.values(createKeys)) {
+      if (record === null || typeof record !== 'object' || record.outcome === 'removed') continue
+      const mapped = collapsed.redirect.get(record.taskId)
+      if (mapped !== undefined) record.taskId = mapped
+    }
     return {
       state: {
         version: STATE_VERSION,
-        tasks: parsed.tasks.map(normalizeTask).filter(Boolean),
-        createKeys: normalizeCreateKeysWithLegacy(parsed.createKeys, parsed.createLog),
+        tasks: collapsed.tasks,
+        createKeys,
         updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Number(parsed.updatedAt) : nowMs(),
         settings: normalizeSettings(parsed.settings, { noticeMode, noticeEvery }),
       },
@@ -2648,19 +2860,105 @@ function ensureAutoDraftTask(sessionId, text, sourceKind, messageId = '') {
   if (plainText === '' && sourceKind === 'retry') return null
   return withStateTransaction(() => {
     const now = nowMs()
-    const existing = state.tasks.find(
-      (task) => task.sessionId === sessionId && isUnclaimedAutoDraft(task, sessionId),
+    const manualTasks = state.tasks.filter(
+      (task) => task.sessionId === sessionId && task.kind === 'manual',
     )
+    // One session = one table. A genuine follow-up never opens a competing
+    // root: it reuses the only root. This is also what makes the earlier race
+    // between an old holder task and a new draft task impossible.
+    const existing =
+      manualTasks.find((task) => isUnclaimedAutoDraft(task, sessionId)) ||
+      manualTasks.find((task) => task.parked !== true && task.status === 'in_progress' && taskHoldsStep(task)) ||
+      manualTasks.find((task) => task.status !== 'cancelled' && hasUnfinishedWork(task)) ||
+      manualTasks[manualTasks.length - 1]
     if (existing !== undefined) {
-      // At most one unclaimed placeholder exists per session. A retry or a
-      // follow-up arriving before the first explicit task call belongs to the
-      // same pending request card; keep its identity and any real title already
-      // shown, filling a generic title once actual text arrives.
-      if (existing.title === AUTO_DRAFT_FALLBACK_TITLE && plainText !== '') {
-        existing.title = autoDraftTitleFromText(plainText)
-      }
-      if (messageId !== '' && existing.autoDraftMessageId !== messageId) {
-        existing.autoDraftMessageId = messageId
+      const lastUserMessageId = existing.lastUserMessageId || existing.autoDraftMessageId || ''
+      if (isUnclaimedAutoDraft(existing, sessionId)) {
+        // At most one unclaimed placeholder exists. A retry or follow-up
+        // before the first explicit task call keeps this identity.
+        if (existing.title === AUTO_DRAFT_FALLBACK_TITLE && plainText !== '') {
+          existing.title = autoDraftTitleFromText(plainText)
+        }
+        existing.parked = false
+        existing.status = 'in_progress'
+        if (messageId !== '' && existing.autoDraftMessageId !== messageId) {
+          existing.autoDraftMessageId = messageId
+        }
+        if ((sourceKind === 'user' || sourceKind === 'im') && messageId !== '') {
+          existing.lastUserMessageId = messageId
+        }
+      } else {
+        existing.parked = false
+        const hasOpenSubtask = existing.subtasks.some(
+          (sub) => sub.status === 'pending' || sub.status === 'in_progress',
+        )
+        const hasOpenPlan = hasOpenSubtask || (existing.subtasks.length === 0 && existing.status !== 'completed' && existing.status !== 'cancelled')
+        if (hasOpenPlan) {
+          // The table is already running. A genuinely new user message gets one
+          // provisional row INSIDE it (never a competing root or a parked task);
+          // the model claims that row by refining it with create/add_subtask.
+          // Retries and duplicate deliveries of the same message never add rows.
+          const newUserMessage =
+            (sourceKind === 'user' || sourceKind === 'im') &&
+            messageId !== '' &&
+            messageId !== lastUserMessageId &&
+            plainText !== ''
+          if (newUserMessage && !existing.subtasks.some((sub) => sub.provisional === true)) {
+            const requestTitle = autoDraftTitleFromText(plainText)
+            existing.subtasks.push({
+              id: newId('sub'),
+              title: requestTitle,
+              doneWhen: `完成本次用户请求：${requestTitle}`,
+              status: 'pending',
+              done: false,
+              evidence: '',
+              autoFinalized: false,
+              provisional: true,
+              updatedAt: now,
+            })
+          }
+          if (
+            existing.status === 'pending' ||
+            existing.status === 'completed' ||
+            existing.status === 'cancelled' ||
+            existing.status === 'needs_review'
+          ) {
+            existing.status = 'in_progress'
+          }
+        } else {
+          // The previous phase finished. Start a new phase IN THE SAME ROOT:
+          // one pending row carries the new request until the model refines
+          // the table. Keeping the old completed rows preserves its history.
+          const requestTitle = autoDraftTitleFromText(plainText)
+          let rowTitle = requestTitle
+          const existingTitles = new Set(existing.subtasks.map((sub) => sub.title))
+          if (existingTitles.has(rowTitle)) {
+            const chars = Array.from(rowTitle)
+            rowTitle = chars.slice(0, Math.max(1, AUTO_DRAFT_TITLE_MAX_CHARS - 9)).join('') + '（新请求）'
+          }
+          existing.subtasks.push({
+            id: newId('sub'),
+            title: rowTitle,
+            doneWhen: `完成本次用户请求：${requestTitle}`,
+            status: 'pending',
+            done: false,
+            evidence: '',
+            autoFinalized: false,
+            provisional: true,
+            updatedAt: now,
+          })
+          existing.title = requestTitle
+          existing.status = 'in_progress'
+          existing.confirmation = null
+          existing.nextAction = ''
+          existing.planChange = ''
+        }
+        if ((sourceKind === 'user' || sourceKind === 'im') && messageId !== '') {
+          existing.lastUserMessageId = messageId
+        }
+        if (messageId !== '') existing.autoDraftMessageId = messageId
+        enforceSingleActiveSubtask(existing)
+        ensureActiveSubtask(existing)
       }
       existing.updatedAt = now
       touchTask(sessionId, existing)
@@ -2668,8 +2966,8 @@ function ensureAutoDraftTask(sessionId, text, sourceKind, messageId = '') {
       return existing
     }
     // Respect the single-holder invariant: if another task still owns the
-    // current step, the new request's card waits in the queue as pending and is
-    // promoted by the normal queue reconciliation when the holder finishes.
+    // current step (a scheduled automation record), the first request card
+    // waits until that system holder finishes.
     const queued = hasRunningStepInSession(sessionId, '')
     const created = {
       id: newId('task'),
@@ -2694,6 +2992,7 @@ function ensureAutoDraftTask(sessionId, text, sourceKind, messageId = '') {
       callsSinceCheck: 0,
       autoDraft: true,
       autoDraftMessageId: messageId,
+      lastUserMessageId: messageId,
       requestKeys: {},
       subtasks: [],
       createdAt: now,
@@ -2707,7 +3006,7 @@ function ensureAutoDraftTask(sessionId, text, sourceKind, messageId = '') {
 }
 
 function snapshot(sessionId = '', options = {}) {
-  return withStateTransaction(() => snapshotLocked(sessionId, options))
+  return withStateTransaction(() => snapshotLocked(sessionId, options), { allowUnavailable: true })
 }
 
 function snapshotLocked(sessionId = '', options = {}) {
@@ -2986,8 +3285,7 @@ function applyActionLocked(action, raw) {
         // that card instead of appending a duplicate: an explicit taskId from
         // the model wins; otherwise prefer the draft holding the current step,
         // then the newest queued draft. Tasks of other sessions are never
-        // candidates, and an unknown/non-draft taskId falls back to normal
-        // create behaviour for backwards compatibility.
+        // candidates.
         const requestedDraftId = typeof payload.taskId === 'string' ? payload.taskId.trim() : ''
         const draftCandidates = state.tasks.filter(
           (candidate) => candidate.sessionId === sessionId && isUnclaimedAutoDraft(candidate, sessionId),
@@ -3000,6 +3298,16 @@ function applyActionLocked(action, raw) {
               null
         const adoptedIndex = adoptedDraft === null ? -1 : state.tasks.indexOf(adoptedDraft)
         const adoptedId = adoptedDraft === null ? '' : adoptedDraft.id
+        // The session's single manual task table, whether provisional or
+        // already claimed. It is never replaced by a second root.
+        const manualTasks = state.tasks.filter(
+          (task) => task.sessionId === sessionId && task.kind === 'manual',
+        )
+        const existingTable =
+          manualTasks.find((task) => task.parked !== true && task.status === 'in_progress' && taskHoldsStep(task)) ||
+          manualTasks.find((task) => task.status !== 'cancelled' && hasUnfinishedWork(task)) ||
+          manualTasks[manualTasks.length - 1] ||
+          null
         // The SAME canonical payload the replay check signs, so a retry of a
         // valid request can never look like a different one.
         const canonical = canonicalCreatePayload(payload, title)
@@ -3013,6 +3321,103 @@ function applyActionLocked(action, raw) {
           autoFinalized: false,
           updatedAt: createdAt,
         }))
+        if (existingTable !== null && existingTable !== adoptedDraft) {
+          // The model called create again in a session that already owns a
+          // table. Keep that table's identity. If its previous phase finished,
+          // start the new phase in place; if work is still open, merge only
+          // genuinely new subtasks so an older unfinished plan is never erased
+          // by a newer prompt.
+          const target = existingTable
+          const hadProvisional = target.subtasks.some((sub) => sub.provisional === true)
+          if (hadProvisional) {
+            // A follow-up prompt left one placeholder row in the table. The
+            // explicit plan now replaces that placeholder while preserving the
+            // completed rows as history of the same task.
+            target.subtasks = target.subtasks.filter((sub) => sub.provisional !== true)
+          }
+          const hasOpen = hasUnfinishedWork(target) || target.subtasks.some(
+            (sub) => sub.status === 'pending' || sub.status === 'in_progress',
+          )
+          let added = 0
+          if (!hasOpen && !hadProvisional) {
+            target.subtasks = subtasks
+            target.title = title
+            target.notes = canonical.notes
+            target.priority = canonical.priority
+            target.reviewRequired = false
+            target.requiresConfirmation = canonical.requiresConfirmation
+            target.confirmation = null
+            target.planRevision = (Number(target.planRevision) || 1) + 1
+            target.runCount = (Number(target.runCount) || 1) + 1
+            target.lastSelfCheckAt = null
+            target.nextAction = ''
+            target.planChange = ''
+            target.callsSinceCheck = 0
+            added = subtasks.length
+          } else {
+            const seen = new Set(
+              target.subtasks.map((sub) => `${sub.title}\u0000${sub.doneWhen}`),
+            )
+            for (const sub of subtasks) {
+              const key = `${sub.title}\u0000${sub.doneWhen}`
+              if (seen.has(key)) continue
+              seen.add(key)
+              target.subtasks.push(sub)
+              added += 1
+            }
+            if (hadProvisional) {
+              target.title = title
+              if (canonical.notes !== '') target.notes = canonical.notes
+              target.planRevision = (Number(target.planRevision) || 1) + 1
+              target.runCount = (Number(target.runCount) || 1) + 1
+              target.lastSelfCheckAt = null
+              target.nextAction = ''
+              target.planChange = ''
+              target.callsSinceCheck = 0
+              target.requiresConfirmation = canonical.requiresConfirmation
+              target.confirmation = null
+            } else if (canonical.notes !== '') {
+              target.notes = canonical.notes
+            }
+            target.priority = canonical.priority
+            if (!hadProvisional) {
+              target.requiresConfirmation = target.requiresConfirmation === true || canonical.requiresConfirmation === true
+              if (target.reviewRequired !== true) target.planRevision = (Number(target.planRevision) || 1) + 1
+            }
+          }
+          target.status = 'in_progress'
+          target.parked = false
+          target.autoDraft = false
+          target.autoDraftMessageId = ''
+          target.updatedAt = createdAt
+          enforceSingleActiveSubtask(target)
+          applyDerivedStatus(target)
+          ensureActiveSubtask(target)
+          touchTask(sessionId, target)
+          if (createRequestId !== '') {
+            recordCreateKey(sessionId, createRequestId, {
+              title,
+              subtaskCount: subtasks.length,
+              signature: createPayloadSignature(canonical),
+              taskId: target.id,
+              outcome: 'created',
+              at: nowMs(),
+            })
+          }
+          saveState()
+          const missingDoneWhen = subtasks.filter((sub) => sub.doneWhen === '').length
+          return {
+            ...snap(),
+            createdTaskId: target.id,
+            message:
+              `Updated the session's single task table "${target.title}" in place` +
+              ` (${added} subtask(s) updated or added; no second task was created).` +
+              (missingDoneWhen > 0
+                ? ` ${missingDoneWhen} subtask(s) have no doneWhen; add acceptance criteria so completion is checkable.`
+                : '') +
+              checkpointText(target),
+          }
+        }
         const next = {
           id: adoptedDraft === null ? newId('task') : adoptedDraft.id,
           sessionId: sessionId === '' ? null : sessionId,
@@ -3055,6 +3460,10 @@ function applyActionLocked(action, raw) {
           planChange: '',
           autoDraft: false,
           autoDraftMessageId: '',
+          lastUserMessageId:
+            adoptedDraft === null
+              ? ''
+              : adoptedDraft.lastUserMessageId || adoptedDraft.autoDraftMessageId || '',
           callsSinceCheck: 0,
           subtasks,
           createdAt: adoptedDraft === null ? createdAt : adoptedDraft.createdAt,
@@ -3265,6 +3674,10 @@ function applyActionLocked(action, raw) {
             }
           }
         }
+        if (target.subtasks.some((item) => item.provisional === true)) {
+          // Authoring the first real subtask claims the follow-up placeholder.
+          target.subtasks = target.subtasks.filter((item) => item.provisional !== true)
+        }
         if (target.subtasks.length >= MAX_SUBTASKS) {
           throw new Error(`A task can hold at most ${MAX_SUBTASKS} subtasks; remove or merge some first.`)
         }
@@ -3391,6 +3804,7 @@ function applyActionLocked(action, raw) {
           const holderConflict = stepHolderConflict(target)
           if (holderConflict !== null) return fail(holderConflict, sessionId)
         }
+        if (sub.provisional === true) sub.provisional = false
         const changed = []
         if (nextTitle !== undefined && nextTitle !== sub.title) {
           sub.title = nextTitle
@@ -3492,6 +3906,7 @@ function applyActionLocked(action, raw) {
         if (nextDone && evidence === '') {
           throw new Error('Completing a subtask requires evidence; call check with status "completed" and evidence.')
         }
+        if (sub.provisional === true) sub.provisional = false
         sub.status = nextDone ? 'completed' : 'pending'
         sub.done = nextDone
         sub.evidence = nextDone ? evidence : ''
@@ -3563,6 +3978,7 @@ function applyActionLocked(action, raw) {
           )
           if (holderConflict !== null) return fail(holderConflict, sessionId)
         }
+        if (sub.provisional === true) sub.provisional = false
         sub.status = status
         sub.done = status === 'completed'
         sub.evidence = status === 'completed' ? evidence : status === 'pending' ? '' : sub.evidence
@@ -3617,6 +4033,7 @@ function applyActionLocked(action, raw) {
         const planChange = typeof payload.planChange === 'string' ? payload.planChange.trim() : ''
         const now = nowMs()
         if (status === 'completed') {
+          sub.provisional = false
           sub.status = 'completed'
           sub.done = true
           sub.evidence = evidence
@@ -3767,6 +4184,17 @@ function applyActionLocked(action, raw) {
         }
         if (status === 'completed' && target.reviewRequired) {
           throw new Error('Auto-finalized subtasks need a self-check with evidence before the task can be completed.')
+        }
+        if (
+          status === 'pending' &&
+          target.kind === 'manual' &&
+          (hasUnfinishedWork(target) || target.subtasks.some((sub) => sub.status === 'pending' || sub.status === 'in_progress'))
+        ) {
+          return fail(
+            `Cannot park "${target.title}": this session has ONE task table and it still has unfinished work. ` +
+              'Keep working through its active/pending subtasks, or explicitly cancel the remaining work first.',
+            sessionId,
+          )
         }
         if (status === 'completed') {
           if (target.requiresConfirmation && target.confirmation === null) {
@@ -4153,7 +4581,7 @@ const NOTICE_POLICY_SENTENCE =
 
 const TOOL_DESCRIPTION = [
   'Read and edit the task list shown above the composer. Manual tasks are per-turn, but pending confirmation/review tasks persist until consumed; scheduled tasks persist until their next occurrence.',
-  'Use action "list" first. A genuine user message auto-opens a provisional card (`autoDraft: true`, zero subtasks): claim that same card with "create" and its taskId instead of adding a duplicate. Create other tasks with "create"; each subtask should include a concrete doneWhen acceptance criterion. When subtasks exist, create starts the first one in_progress automatically.',
+  'Use action "list" first. A session has exactly ONE manual task table (plus independent schedule records). A genuine user message opens a provisional table (`autoDraft: true`, zero subtasks) or updates the existing table. Claim the provisional table with "create" using its taskId. On later turns, NEVER create a second task: inspect the existing table and update its subtasks with add_subtask/edit_subtask/remove_subtask/update_task. If "create" is called again on the same table, the plugin keeps the same root and merges only novel subtasks when work is unfinished, or starts the new phase in place after the previous phase finished. Each subtask needs a concrete doneWhen acceptance criterion; the first pending subtask starts in_progress automatically.',
   NOTICE_POLICY_SENTENCE + ' Read it: it names the current subtask, doneWhen, evidence, last self-check, and whether the self-check is overdue.',
   'Work on one subtask at a time. When its doneWhen is met, call "check" with status "completed" and concrete evidence before starting the next subtask. "set_subtask_status" and "toggle_subtask" also require evidence for completion.',
   'Use "check" with status "in_progress" to record a checkpoint while still working; nextAction and planChange are recorded, and planChange increments planRevision.',
@@ -4168,12 +4596,12 @@ const TOOL_DESCRIPTION = [
 const TASK_PROMPT = [
   '## Task popup protocol',
   'The task list is your external self-state, not a final report. The user watches it while you work. Manual tasks are per-turn, but a pending confirmation or review task is retained until consumed; scheduled tasks persist for review until their next occurrence.',
-  'For every user request, start with `task_window` action "list". A genuine user message automatically opens a provisional task card with `autoDraft: true` and zero subtasks. Claim that SAME card with `create` (pass its `taskId` when available) using 3–7 concrete subtasks and a real `doneWhen` for each; `create` replaces the draft in place and preserves its id, so never create a second task for the same request. Adding subtasks directly to the draft with `add_subtask` also claims it. When no auto-draft exists (it was already claimed, or this is a scheduled/automation run), use `create` or the scheduled task as above; `create` starts the first subtask in_progress automatically.',
+  'For every user request, start with `task_window` action "list". A session has ONE manual task table: a genuine user message either opens a provisional table (`autoDraft: true`, zero subtasks) or reuses the existing table. On the first turn, claim that SAME table with `create` (pass its `taskId` when available) using 3–7 concrete subtasks and a real `doneWhen` each; `create` replaces the draft in place and preserves its id. On every later user message, read the current table and combine the new request with existing tasks/subtasks: use `add_subtask` for new work, `edit_subtask` to revise `doneWhen`/title, or `set_subtask_status` with evidence to reopen/close. NEVER create a second task for the same session. Calling `create` again is safe: if the table still has unfinished work it merges only genuinely new subtasks and keeps the existing plan; if the previous phase completely finished, it starts the new phase in place under the same root. There is no separate old/new task to switch between.',
   'Work on one subtask at a time. ' + NOTICE_POLICY_SENTENCE + ' When a notice arrives it shows the current subtask, its doneWhen, accumulated evidence, the last self-check, and whether the self-check is overdue; use it to know where you are.',
   'When the doneWhen is met, call `task_window` action "check" with `status: "completed"` and concrete `evidence` before starting the next subtask. Completion without evidence is refused. If the subtask is still in progress and the state is stale, call "check" with `status: "in_progress"`, a short evidence note, and the next action; this resets the self-check counter.',
   'When the plan changes, add, edit, or remove subtasks immediately; `edit_subtask` changes a title, doneWhen, or evidence without losing progress, and `planChange` on `check` records the revision. Never batch completions at the end of the turn. At normal turn end an unchecked active subtask is auto-finalized but the task becomes `needs_review`, not completed. On error, abort, or interruption nothing is cancelled: the plan and its current step are kept for the next turn. Only an explicit cancel ends a task.',
   'Scheduled/automation runs arrive as either `[SCHEDULE REMINDER BATCH]` or the single `[SCHEDULE REMINDER]` framing. They use a persistent task whose title starts with "定时任务：" and which stays visible after the turn for review; the next occurrence resets it, archives the previous run, and carries auto-finalized items into a review subtask. Call `list`, add 3–7 subtasks with doneWhen immediately, and keep statuses current. If the notice says PLAN INCOMPLETE, add the missing plan items before doing more work.',
-  'If `taskId` is omitted, task-scoped actions target this session\'s runnable task in list order (earliest created first), preferring the one holding the current step; still pass `taskId` and `subtaskId` explicitly. A task with `reviewRequired` or status `needs_review` cannot be marked completed until each auto-finalized subtask is checked with evidence; `check` without a subtaskId reviews the first auto-finalized item.',
+  'Pass `taskId` and `subtaskId` explicitly. A session\'s manual task table is unique, so if `taskId` is omitted for a manual task the actions resolve to that same table. A table with `reviewRequired` or status `needs_review` cannot be marked completed until each auto-finalized subtask is checked with evidence; `check` without a subtaskId reviews the first auto-finalized item. While the unique table has pending or in-progress subtasks, never park it or end the turn: finish/check the current subtask and continue to the next in subtask order. `set_status pending` is refused for a manual table with unfinished work.',
   'When a task needs a user decision or confirmation, call `request_confirmation` for that task so the client popup is used instead of a plain-text question; do not ask the same question again in text. The popup offers suggested options and a custom answer; after the user answers, call `list` and follow `task.confirmation`.',
   'Use `task_window` for task tracking even if `todo_write` is also available. Do not answer a confirmation yourself.',
   'If an `AUTO-CONTINUE` reminder arrives, the turn was about to close while your plan still had pending subtasks. Do not restate the plan, do not ask whether to continue, and do not reply with a closing summary: finish the named current subtask, `check` it with evidence, and go on to the next one. The reminder stops after a few steps; if you cannot finish, say exactly what blocks you and what you need from the user.',
