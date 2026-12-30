@@ -67,6 +67,7 @@
 
 ## 验证
 
+- 0.4.10 修复用户手动折叠的任务在任务列表刷新（包括整页重载、组件重新挂载）后被自动展开的问题：按会话在浏览器本地存储中记录显式折叠的任务，重载后跳过默认展开；重新展开该任务时清除记录，新出现且没有折叠记录的任务仍默认展开。新增 `tests/collapsed-persists-remount.test.mjs`，仓库全部 7 个测试文件通过。
 - 0.4.9 修复普通用户请求进入会话时任务列表为空、必须依赖智能体主动调用 `task_window create` 才显示任务卡的问题：新增 `autoDraft` 草稿卡与显式 `create(taskId)` 原地认领协议，并处理取消、清理、并发去重、定时任务排除和旧数据兼容。新增 `tests/auto-draft-and-claim.test.mjs`，仓库全部 6 个测试文件通过。
 - 0.4.8 修复两项问题：新出现的已完成/待复核任务首次显示即展开，同时记住用户的手动折叠；任务状态读写增加跨进程锁与写前最新状态合并，多窗口/多 Host 进程交替创建或修改任务不再互相覆盖，并保留损坏主档的 `.bak` 恢复路径。新增 `tests/preview-default-expanded.test.mjs`、`tests/concurrent-state-merge.test.mjs`，仓库全部 5 个测试文件通过。
 - 0.4.7 修复任务队列、自动接续与自状态选择以 `createdAt` 而非用户列表顺序排序的缺陷：前插到列表首位的新任务（创建时间更新）现在会在持有者完成后先于下方旧任务执行；`promoteQueuedTasks`、`reviveStalledSession`、`enforceSingleHolder`、`activeTaskForSession` 统一遵循 `state.tasks` 的当前列表顺序，仅用 `createdAt` 作为同一位置任务的并列 tiebreaker。新增 `tests/front-insert-order.test.mjs` 覆盖“第 9 任务先创建、第 1 任务后前插”的回归场景。

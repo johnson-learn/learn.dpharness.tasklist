@@ -9,6 +9,37 @@ window.__ModuleLoader__.load({
     const API = '/task-window-popup/api'
     const POLL_MS = 1000
 
+    // Task rows default to expanded so finished/review work stays readable.
+    // Remember only explicit user collapses, per session, so a full page reload
+    // (which remounts this component and clears its in-memory refs) does not
+    // undo the user's choice. New tasks with no stored preference still open.
+    const COLLAPSED_TASKS_STORAGE_PREFIX = 'task-window-popup.collapsed-tasks.v1:'
+
+    function readCollapsedTasks(sessionId) {
+      if (typeof sessionId !== 'string' || sessionId === '') return new Set()
+      try {
+        const raw = window.localStorage.getItem(COLLAPSED_TASKS_STORAGE_PREFIX + sessionId)
+        if (!raw) return new Set()
+        const parsed = JSON.parse(raw)
+        if (!Array.isArray(parsed)) return new Set()
+        return new Set(parsed.filter((id) => typeof id === 'string' && id !== ''))
+      } catch {
+        return new Set()
+      }
+    }
+
+    function writeCollapsedTasks(sessionId, ids) {
+      if (typeof sessionId !== 'string' || sessionId === '') return
+      try {
+        const key = COLLAPSED_TASKS_STORAGE_PREFIX + sessionId
+        if (ids.size === 0) window.localStorage.removeItem(key)
+        else window.localStorage.setItem(key, JSON.stringify([...ids]))
+      } catch {
+        // Storage may be unavailable (quota, privacy mode). The in-memory set
+        // still protects collapsed rows for the life of this renderer.
+      }
+    }
+
     const zh = {
       dockCount: '任务列表（共 {count} 个任务）',
       dockEmpty: '暂无任务',
@@ -1494,6 +1525,7 @@ window.__ModuleLoader__.load({
       const snapshot = useStore(store)
       const [collapsed, setCollapsed] = React.useState(false)
       const [expandedTasks, setExpandedTasks] = React.useState(() => new Set())
+      const collapsedTasksRef = React.useRef(readCollapsedTasks(sessionId))
       const [listHeight, setListHeight] = React.useState(readStoredListHeight)
       const [sized, setSized] = React.useState(readStoredSized)
       const [resizing, setResizing] = React.useState(false)
@@ -2035,6 +2067,9 @@ window.__ModuleLoader__.load({
             : tasksAfter.find((item) => item.id === resolvedId)
           setTaskEditing(null)
           if (made !== undefined) {
+            if (collapsedTasksRef.current.delete(made.id)) {
+              writeCollapsedTasks(sessionId, collapsedTasksRef.current)
+            }
             setExpandedTasks((current) => {
               const next = new Set(current)
               next.add(made.id)
@@ -2516,8 +2551,14 @@ window.__ModuleLoader__.load({
       const toggleTask = (taskId) => {
         setExpandedTasks((current) => {
           const next = new Set(current)
-          if (next.has(taskId)) next.delete(taskId)
-          else next.add(taskId)
+          if (next.has(taskId)) {
+            next.delete(taskId)
+            collapsedTasksRef.current.add(taskId)
+          } else {
+            next.add(taskId)
+            collapsedTasksRef.current.delete(taskId)
+          }
+          writeCollapsedTasks(sessionId, collapsedTasksRef.current)
           return next
         })
       }
@@ -2558,6 +2599,7 @@ window.__ModuleLoader__.load({
         setTaskDraft({ title: '', notes: '' })
         setTaskPendingDelete(null)
         setTaskError('')
+        collapsedTasksRef.current = readCollapsedTasks(sessionId)
         setExpandedTasks(new Set())
         autoExpandedTasks.current = new Set()
       }, [sessionId])
@@ -2572,6 +2614,7 @@ window.__ModuleLoader__.load({
           // therefore still opens automatically.
           if (!autoExpandedTasks.current.has(task.id)) {
             autoExpandedTasks.current.add(task.id)
+            if (collapsedTasksRef.current.has(task.id)) continue
             toExpand.push(task.id)
           }
         }
@@ -3300,6 +3343,9 @@ window.__ModuleLoader__.load({
                                       event.stopPropagation()
                                     }
                                     setTaskMenuFor(null)
+                                    if (collapsedTasksRef.current.delete(task.id)) {
+                                      writeCollapsedTasks(sessionId, collapsedTasksRef.current)
+                                    }
                                     setExpandedTasks((current) => {
                                       if (current.has(task.id)) return current
                                       const next = new Set(current)
