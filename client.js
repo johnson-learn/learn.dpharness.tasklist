@@ -49,6 +49,8 @@ window.__ModuleLoader__.load({
       retry: '重试',
       statusPending: '待开始',
       statusInProgress: '进行中',
+      statusDraftPending: '待整理',
+      statusDraftInProgress: '整理中',
       statusCompleted: '已完成',
       statusCancelled: '已取消',
       statusAwaiting: '待确认',
@@ -164,6 +166,8 @@ window.__ModuleLoader__.load({
       retry: 'Retry',
       statusPending: 'Pending',
       statusInProgress: 'In progress',
+      statusDraftPending: 'To triage',
+      statusDraftInProgress: 'Triaging',
       statusCompleted: 'Completed',
       statusCancelled: 'Cancelled',
       statusAwaiting: 'Awaiting',
@@ -1206,6 +1210,12 @@ window.__ModuleLoader__.load({
       if (task.status === 'needs_review' || task.reviewRequired === true) return 'needs_review'
       if (awaiting) return 'awaiting'
       if (task.status === 'completed') return 'completed'
+      // An autoDraft is a temporary inbox placeholder, not a confirmed plan
+      // item. Showing "待开始/进行中" here made an unclassified user message
+      // look like a committed task. Keep its triage phase distinct from work.
+      if (task.autoDraft === true) {
+        return task.status === 'in_progress' ? 'draft_in_progress' : 'draft_pending'
+      }
       if (task.status === 'in_progress') return 'in_progress'
       return 'pending'
     }
@@ -1218,6 +1228,10 @@ window.__ModuleLoader__.load({
           return t('statusNeedsReview')
         case 'in_progress':
           return t('statusInProgress')
+        case 'draft_in_progress':
+          return t('statusDraftInProgress')
+        case 'draft_pending':
+          return t('statusDraftPending')
         case 'completed':
           return t('statusCompleted')
         case 'cancelled':
@@ -1935,6 +1949,12 @@ window.__ModuleLoader__.load({
       }
       const beginTaskInsert = (anchor, position) => {
         setTaskMenuFor(null)
+        // Authoring one task or subtask at a time. Leaving the previous form
+        // mounted put the "新任务标题" box directly above the new subtask form,
+        // so clicking "新增子任务" looked like it had opened "新建任务".
+        cancelEdit()
+        setMenuFor(null)
+        setPendingDelete(null)
         setTaskEditing({ anchorId: anchor ? anchor.id : '', position })
         setTaskDraft({ title: '', notes: '' })
         setTaskError('')
@@ -1945,6 +1965,9 @@ window.__ModuleLoader__.load({
       }
       const beginTaskEdit = (task) => {
         setTaskMenuFor(null)
+        cancelEdit()
+        setMenuFor(null)
+        setPendingDelete(null)
         setTaskEditing({ taskId: task.id })
         setTaskDraft({ title: task.title || '', notes: task.notes || '' })
         setTaskError('')
@@ -2203,6 +2226,9 @@ window.__ModuleLoader__.load({
         setTaskMenuFor(null)
       }
       const beginEdit = (task, sub) => {
+        cancelTaskEdit()
+        setTaskMenuFor(null)
+        setTaskPendingDelete(null)
         setEditing({ taskId: task.id, subtaskId: sub.id })
         setDraft({
           title: sub.title || '',
@@ -2219,6 +2245,9 @@ window.__ModuleLoader__.load({
         // kept, so the retry is deduped by the host instead of inserting a
         // duplicate. Rotating it here is exactly how "close and retry" produced
         // two identical subtasks.
+        cancelTaskEdit()
+        setTaskMenuFor(null)
+        setTaskPendingDelete(null)
         const pending = unresolvedAddFor(task.id)
         resetAddRequest()
         addRequestId.current = pending !== undefined ? pending.requestId : newAddRequestId()
@@ -2244,6 +2273,9 @@ window.__ModuleLoader__.load({
         //
         // That rotation is wrong while this task's add is still unresolved: the
         // earlier attempt may have committed, so the key must survive to dedupe it.
+        cancelTaskEdit()
+        setTaskMenuFor(null)
+        setTaskPendingDelete(null)
         const pending = unresolvedAddFor(task.id)
         resetAddRequest()
         addRequestId.current = pending !== undefined ? pending.requestId : newAddRequestId()
@@ -3023,7 +3055,7 @@ window.__ModuleLoader__.load({
                 // to grow the list, push down to shrink it. It is a button so the
                 // height is also reachable by keyboard, and a double click
                 // restores the default.
-                sorted.length > 0
+                sorted.length > 0 || (!snapshot.loading && !snapshot.error)
                   ? h(
                   'div',
                   {
@@ -3836,6 +3868,9 @@ window.__ModuleLoader__.load({
                       taskEditingHere && taskEditing.position !== 'before' ? taskForm : null,
                     )
                   }),
+                  sorted.length === 0
+                    ? h('div', { className: 'twp-inline-empty' }, t('dockEmpty'))
+                    : null,
                   // A task can always be added after the last row, even when the
                   // list is empty: without this the only entries would be row menus.
                   h(

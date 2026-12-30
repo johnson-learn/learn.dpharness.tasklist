@@ -249,6 +249,25 @@ function withStateTransaction(fn) {
     releaseStateLock()
   }
 }
+// Read-only snapshot access. If the data directory itself is unusable (for
+// example a configured dataDir points at a regular file), the host must still
+// activate and serve a degraded snapshot with loadError instead of throwing out
+// of apply() or out of every UI poll. Mutating paths stay strict and reject the
+// write before touching state.
+function withStateRead(fn) {
+  try {
+    acquireStateLock()
+  } catch (error) {
+    loadError = error instanceof Error ? error.message : String(error)
+    return fn()
+  }
+  try {
+    refreshStateFromDiskLocked()
+    return fn()
+  } finally {
+    releaseStateLock()
+  }
+}
 let loadError = ''
 // A migration or backup recovery is informational, not a failure: it must not
 // keep painting an error banner (or inject DATA WARNING) forever.
@@ -1500,7 +1519,19 @@ function maybeContinueTurnLocked(agent, sessionId) {
 function initializeState(config) {
   dataDir = resolveDataDir(config)
   dataFile = join(dataDir, 'tasks.json')
-  acquireStateLock()
+  try {
+    acquireStateLock()
+  } catch (error) {
+    // Keep activation alive in read-only degraded mode. The tool, HTTP handler
+    // and UI then report loadError and refuse mutations instead of crashing the
+    // Host or pretending that tasks were saved.
+    state = emptyState()
+    recoveredFrom = ''
+    recoveryNotice = ''
+    loadError = error instanceof Error ? error.message : String(error)
+    lastTouchedTask.clear()
+    return
+  }
   try {
     initializeStateLocked(config)
   } finally {
@@ -2292,6 +2323,20 @@ function reconcileTurnEndLocked(sessionId, reasonKind) {
     task.updatedAt = nowMs()
     changed = true
   }
+  // A planless draft queued behind another holder used to be skipped above
+  // (status pending, no active subtask), so it survived the normal turn end as
+  // an apparently open task. If the assistant did not triage it during the
+  // turn it belongs to, it is not unfinished work: cancel it so turn/start can
+  // remove the stale placeholder instead of piling copies up in the list.
+  if (normal) {
+    for (const task of state.tasks) {
+      if (task.sessionId !== sessionId || !isUnclaimedAutoDraft(task, sessionId)) continue
+      task.status = 'cancelled'
+      task.nextAction = ''
+      task.updatedAt = nowMs()
+      changed = true
+    }
+  }
   // The task that held this session's current step may have just finished, so
   // whoever was queued behind it inherits the step now. Doing this here is what
   // turns "queued" into "pending until its turn" instead of "pending forever".
@@ -2707,7 +2752,7 @@ function ensureAutoDraftTask(sessionId, text, sourceKind, messageId = '') {
 }
 
 function snapshot(sessionId = '', options = {}) {
-  return withStateTransaction(() => snapshotLocked(sessionId, options))
+  return withStateRead(() => snapshotLocked(sessionId, options))
 }
 
 function snapshotLocked(sessionId = '', options = {}) {
@@ -2762,7 +2807,16 @@ function fail(message, sessionId = '') {
 }
 
 function applyAction(action, raw) {
-  return withStateTransaction(() => applyActionLocked(action, raw))
+  try {
+    return withStateTransaction(() => applyActionLocked(action, raw))
+  } catch (error) {
+    // A lock/path failure happens before the transaction body can run, so no
+    // mutation took place. Return the normal structured failure shape; fail()
+    // takes a read-only snapshot which itself falls back safely when the lock
+    // cannot be acquired.
+    loadError = error instanceof Error ? error.message : String(error)
+    return fail(`Task state is unavailable: ${loadError}`, raw && typeof raw.sessionId === 'string' ? raw.sessionId : '')
+  }
 }
 
 function applyActionLocked(action, raw) {
@@ -4153,7 +4207,7 @@ const NOTICE_POLICY_SENTENCE =
 
 const TOOL_DESCRIPTION = [
   'Read and edit the task list shown above the composer. Manual tasks are per-turn, but pending confirmation/review tasks persist until consumed; scheduled tasks persist until their next occurrence.',
-  'Use action "list" first. A genuine user message auto-opens a provisional card (`autoDraft: true`, zero subtasks): claim that same card with "create" and its taskId instead of adding a duplicate. Create other tasks with "create"; each subtask should include a concrete doneWhen acceptance criterion. When subtasks exist, create starts the first one in_progress automatically.',
+  'Use action "list" first. A genuine user message auto-opens a temporary inbox draft (`autoDraft: true`, zero subtasks). Do not automatically turn each message into a task and never ask the user to claim it: triage it yourself. If it continues, corrects, or discusses existing work, update the relevant existing task and delete the draft placeholder. If it is a separate actionable request, claim that draft with "create" and its taskId; if it needs no task tracking, delete the draft. Only create other tasks for genuinely separate work; each subtask should include a concrete doneWhen acceptance criterion. When subtasks exist, create starts the first one in_progress automatically.',
   NOTICE_POLICY_SENTENCE + ' Read it: it names the current subtask, doneWhen, evidence, last self-check, and whether the self-check is overdue.',
   'Work on one subtask at a time. When its doneWhen is met, call "check" with status "completed" and concrete evidence before starting the next subtask. "set_subtask_status" and "toggle_subtask" also require evidence for completion.',
   'Use "check" with status "in_progress" to record a checkpoint while still working; nextAction and planChange are recorded, and planChange increments planRevision.',
@@ -4168,7 +4222,7 @@ const TOOL_DESCRIPTION = [
 const TASK_PROMPT = [
   '## Task popup protocol',
   'The task list is your external self-state, not a final report. The user watches it while you work. Manual tasks are per-turn, but a pending confirmation or review task is retained until consumed; scheduled tasks persist for review until their next occurrence.',
-  'For every user request, start with `task_window` action "list". A genuine user message automatically opens a provisional task card with `autoDraft: true` and zero subtasks. Claim that SAME card with `create` (pass its `taskId` when available) using 3–7 concrete subtasks and a real `doneWhen` for each; `create` replaces the draft in place and preserves its id, so never create a second task for the same request. Adding subtasks directly to the draft with `add_subtask` also claims it. When no auto-draft exists (it was already claimed, or this is a scheduled/automation run), use `create` or the scheduled task as above; `create` starts the first subtask in_progress automatically.',
+  'For every user request, start with `task_window` action "list". A genuine user message first opens a temporary inbox draft with `autoDraft: true`, zero subtasks, and a status shown as "待整理"/"Triaging". This is a placeholder for you to classify, NOT an obligation to add the message as a task, and the user never has to claim it manually. Read its content together with the existing tasks, then triage it immediately: (1) if it continues, corrects, adds detail to, or asks about existing work, update that existing task (edit, add/edit/remove subtasks, set status, check, etc.) and delete the draft placeholder with `delete` and its `taskId`; (2) if it is a separate actionable request, claim that draft with `create` and its `taskId` using 3–7 concrete subtasks and a real `doneWhen` each; `create` replaces it in place and preserves its id; (3) if it is ordinary conversation needing no task tracking, delete the draft. Never leave a copied/untouched draft behind or let several messages pile up as tasks. When no draft exists (already handled, or a scheduled/automation run), update an existing relevant task when appropriate or use `create` for new work; `create` starts the first subtask in_progress automatically.',
   'Work on one subtask at a time. ' + NOTICE_POLICY_SENTENCE + ' When a notice arrives it shows the current subtask, its doneWhen, accumulated evidence, the last self-check, and whether the self-check is overdue; use it to know where you are.',
   'When the doneWhen is met, call `task_window` action "check" with `status: "completed"` and concrete `evidence` before starting the next subtask. Completion without evidence is refused. If the subtask is still in progress and the state is stale, call "check" with `status: "in_progress"`, a short evidence note, and the next action; this resets the self-check counter.',
   'When the plan changes, add, edit, or remove subtasks immediately; `edit_subtask` changes a title, doneWhen, or evidence without losing progress, and `planChange` on `check` records the revision. Never batch completions at the end of the turn. At normal turn end an unchecked active subtask is auto-finalized but the task becomes `needs_review`, not completed. On error, abort, or interruption nothing is cancelled: the plan and its current step are kept for the next turn. Only an explicit cancel ends a task.',
@@ -4249,6 +4303,13 @@ function renderToolValue(_args, value) {
       if (subtasks.length > 20) lines.push(`  - ...and ${subtasks.length - 20} more subtasks`)
     })
     if (tasks.length > 25) lines.push(`- ...and ${tasks.length - 25} more`)
+    const drafts = tasks.filter((task) => task.autoDraft === true)
+    if (drafts.length > 0) {
+      lines.push(
+        '',
+        `INBOX DRAFTS (${drafts.length}): provisional cards for new user messages, not confirmed tasks. Triage each now from its content and the existing list: update an existing task when it continues/corrects that work and delete the draft placeholder; claim with create(taskId=draft.id) only when it is genuinely separate new work; or delete the draft when no task tracking is needed. Never duplicate its text as a new task or ask the user to claim it.`,
+      )
+    }
   }
   return [{ type: 'text', text: lines.join('\n') }]
 }

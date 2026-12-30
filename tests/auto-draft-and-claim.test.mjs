@@ -63,7 +63,10 @@ async function fresh() {
   const textOf = (message) => (Array.isArray(message.content) ? message.content : [])
     .map((part) => (part && part.type === 'text' ? part.text : '')).join('\n');
   const onDisk = () => JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks.json'), 'utf8'));
-  return { call, fire, userMessage, turnStart, turnEnd, turnStopping, steered, textOf, sid, dataDir, onDisk };
+  return {
+    call, fire, userMessage, turnStart, turnEnd, turnStopping, steered, textOf, sid, dataDir, onDisk,
+    render: (value) => tool.output.render({}, value)[0].text,
+  };
 }
 
 // 1. Ordinary prompt appears immediately, duplicate/retry messages reuse it,
@@ -295,16 +298,70 @@ async function fresh() {
   console.log('PASS | unclaimed draft lifecycle: cancel, prune, reuse after interruption');
 }
 
-// 6. The system prompt and tool description teach the claim protocol.
+// 6. Triage (not blind claiming): a queued draft is clearly reported as an
+// inbox placeholder; updating existing work keeps the draft removable; a draft
+// left untouched behind another holder is cancelled at normal turn end and
+// pruned on the next turn instead of accumulating as a fake task.
+{
+  const t = await fresh();
+  const old = await t.call({
+    action: 'create',
+    title: '旧任务仍在执行',
+    subtasks: [{ title: '旧步骤', doneWhen: '完成旧步骤' }],
+  });
+  const oldTask = old.tasks[0];
+  t.userMessage('补充：结果要包含回归证据', { id: 'msg-triage' });
+  let rendered = t.render(await t.call({ action: 'list' }));
+  let tasks = (await t.call({ action: 'list' })).tasks;
+  const draft = tasks.find((item) => item.autoDraft === true);
+  assert.ok(draft);
+  assert.equal(draft.status, 'pending');
+  assert.match(rendered, /INBOX DRAFTS \(1\)/u);
+  assert.match(rendered, /delete the draft placeholder/u);
+  assert.match(rendered, /Never duplicate its text as a new task or ask the user to claim it/u);
+
+  const updated = await t.call({
+    action: 'update_task',
+    taskId: oldTask.id,
+    title: '旧任务（含补充要求）',
+  });
+  assert.equal(updated.tasks.length, 2, 'updating existing work must not silently turn the draft into a task');
+  assert.equal(updated.tasks.find((item) => item.id === draft.id).autoDraft, true);
+  const dismissed = await t.call({ action: 'delete', taskId: draft.id });
+  assert.equal(dismissed.tasks.length, 1, 'deleting the draft placeholder must leave only the updated task');
+  assert.equal(dismissed.tasks[0].id, oldTask.id);
+  assert.equal(dismissed.tasks[0].title, '旧任务（含补充要求）');
+  assert.equal(dismissed.tasks[0].subtasks.length, 1);
+
+  t.userMessage('普通问答不应变成任务', { id: 'msg-qa' });
+  tasks = (await t.call({ action: 'list' })).tasks;
+  const qaDraft = tasks.find((item) => item.autoDraft === true);
+  assert.ok(qaDraft);
+  t.turnEnd();
+  tasks = (await t.call({ action: 'list' })).tasks;
+  assert.equal(
+    tasks.find((item) => item.id === qaDraft.id).status,
+    'cancelled',
+    'an untouched draft queued behind a holder must be cancelled at normal turn end',
+  );
+  t.turnStart();
+  tasks = (await t.call({ action: 'list' })).tasks;
+  assert.equal(tasks.some((item) => item.autoDraft === true), false, 'stale draft is pruned on the next turn start');
+  assert.equal(tasks.length, 1, 'only the real existing task remains');
+  console.log('PASS | inbox draft triage: update existing + delete placeholder; untouched queued draft auto-pruned');
+}
+
+// 7. The system prompt and tool description teach triage without unnecessary tasks.
 {
   const t = await fresh();
   // The text is stable in source; checking through the persisted tool registration
   // is intentionally omitted because the tool object is captured by fresh().
   const source = fs.readFileSync(PLUGIN, 'utf8');
   assert.match(source, /autoDraft: true/u);
-  assert.match(source, /pass its `taskId` when available/u);
-  assert.match(source, /never create a second task for the same request/u);
-  console.log('PASS | prompt protocol documents claiming the auto-draft');
+  assert.match(source, /temporary inbox draft/u);
+  assert.match(source, /Never leave a copied\/untouched draft behind/u);
+  assert.match(source, /delete the draft placeholder/u);
+  console.log('PASS | prompt protocol documents triage of the auto-draft');
 }
 
 console.log('AUTO-DRAFT + CLAIM REGRESSION SUITE PASSED');
