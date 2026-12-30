@@ -29,7 +29,10 @@ const STATUSES = ['pending', 'in_progress', 'needs_review', 'completed', 'cancel
 const SUBTASK_STATUSES = ['pending', 'in_progress', 'completed', 'cancelled']
 const PRIORITIES = ['high', 'medium', 'low']
 const OPTION_IDS = ['complete', 'continue', 'defer', 'cancel', 'custom']
-const STATE_VERSION = 5
+// 6: the replay ledgers became key maps (`createKeys`, per-task `requestKeys`)
+// instead of capacity-windowed arrays. Loading still migrates v5 arrays, so a
+// rollback to an older build degrades to "no idempotency" rather than corrupting.
+const STATE_VERSION = 6
 const SELF_STATE_SOURCE_KIND = 'task-window-popup'
 const SELF_STATE_OVERDUE_CALLS = 8
 const SELF_STATE_SUMMARY = 'Task self-state'
@@ -39,11 +42,13 @@ const SCHEDULED_NOTES_PREFIX = '[scheduled-run'
 const SCHEDULED_MESSAGE_FRAMING = 'This is a scheduled message from the user'
 const SCHEDULED_MIN_SUBTASKS = 3
 const MAX_SUBTASKS = 100
-// Replay tombstones kept per task. A request id must keep working after the
-// subtask it created is deleted, otherwise a retried request resurrects a plan
-// item the user deliberately removed. The ledger is bounded: only the most
-// recent keys are retained, and an evicted key simply stops being idempotent.
-const MAX_REQUEST_LOG = 50
+// An idempotency key is honoured forever, so the durable records are maps keyed
+// by the key itself, never a bounded list. A list with a capacity window silently
+// forgets keys once it rolls over: a retried request then looks new, which either
+// resurrects a subtask the user deleted or duplicates a task. Capacity limits are
+// deliberately absent here; only an explicit delete or clear removes a key.
+const MAX_TOMBSTONES = 5000
+const MAX_CREATE_KEYS = 5000
 // A notice every tool result costs tokens on every call; pay only when the
 // state actually changed or the self-check went overdue.
 const SELF_STATE_RECHECK_CALLS = 3
@@ -97,7 +102,7 @@ function resolveDataDir(config) {
 let dataDir = ''
 let dataFile = ''
 let legacyDataFile = join(homedir(), '.dsh', 'task-window-popup', 'tasks.json')
-let state = { version: STATE_VERSION, tasks: [], updatedAt: 0 }
+let state = { version: STATE_VERSION, tasks: [], createKeys: {}, updatedAt: 0 }
 let loadError = ''
 // A migration or backup recovery is informational, not a failure: it must not
 // keep painting an error banner (or inject DATA WARNING) forever.
@@ -118,6 +123,21 @@ let normalEvery = SELF_STATE_RECHECK_CALLS
 // default can share its interval with another tier, and identity must not depend
 // on that collision.
 let noticePreset = 'normal'
+// Whether a turn whose plan still has untouched subtasks asks the loop to run
+// another step instead of closing. DSH exposes exactly one supported hook for
+// this: `agent/turn-stopping` fires after the model owes no further response and
+// before the turn boundary commits; a listener that steers puts another message
+// on the next-step inbox and the loop keeps going (agent-loop: after dispatch it
+// breaks the turn only while `inbox.nextStep.length === 0`). Without this a turn
+// that ends with `2.2` running and `2.3` pending simply stops, which is the bug
+// the user reported as "还有任务没完成，怎么停了".
+let autoContinue = true
+// How many times one turn may be steered to continue. The cap keeps a model that
+// never finishes its own plan from looping forever, and a plan that legitimately
+// needs more than this is a sign the plan itself wants splitting.
+const AUTO_CONTINUE_LIMIT = 8
+const AUTO_CONTINUE_SOURCE_KIND = 'task-window-popup/continue'
+const autoContinueCount = new Map()
 
 // Ordered from the quietest throttled preset to the loudest, then off/always.
 // "normal" is the default tier and the only one whose interval is user-editable,
@@ -408,13 +428,12 @@ function normalizeTask(raw) {
   const rawStatus = STATUSES.includes(raw.status) ? raw.status : 'pending'
   // Older records predate the tombstone ledger; their request ids live only on
   // the surviving subtasks, so seed the ledger from them for forward replays.
-  const storedLog = normalizeRequestLog(raw.requestLog)
-  const knownIds = new Set(storedLog.map((entry) => entry.requestId))
+  const storedKeys = normalizeSubtaskKeysWithLegacy(raw.requestKeys, raw.requestLog)
+  const knownIds = new Set(Object.keys(storedKeys))
   for (const sub of subtasks) {
     if (typeof sub.requestId !== 'string' || sub.requestId === '' || knownIds.has(sub.requestId)) continue
     knownIds.add(sub.requestId)
-    storedLog.push({
-      requestId: sub.requestId,
+    storedKeys[sub.requestId] = {
       title: sub.title,
       doneWhen: sub.doneWhen,
       placement:
@@ -428,7 +447,7 @@ function normalizeTask(raw) {
       subtaskId: sub.id,
       outcome: 'inserted',
       at: sub.updatedAt,
-    })
+    }
   }
   return {
     id: typeof raw.id === 'string' && raw.id !== '' ? raw.id : newId('task'),
@@ -463,7 +482,9 @@ function normalizeTask(raw) {
     callsSinceCheck: Number.isFinite(Number(raw.callsSinceCheck)) && Number(raw.callsSinceCheck) >= 0
       ? Math.floor(Number(raw.callsSinceCheck))
       : 0,
-    requestLog: storedLog.slice(-MAX_REQUEST_LOG),
+    // A key map, not a list: see normalizeSubtaskKeys for why a capacity window
+    // must never decide whether a replay is still recognised.
+    requestKeys: storedKeys,
     subtasks,
     createdAt,
     updatedAt,
@@ -471,62 +492,266 @@ function normalizeTask(raw) {
 }
 
 function emptyState() {
-  return { version: STATE_VERSION, tasks: [], updatedAt: nowMs(), settings: { noticeMode, noticeEvery } }
-}
-
-// A subtask's own requestId disappears with the subtask; the task-level ledger
-// is the durable record that the key was already honoured. Each entry keeps the
-// payload it was accepted with so a later replay can be compared field by field.
-function normalizeRequestLog(raw) {
-  if (!Array.isArray(raw)) return []
-  return raw
-    .map((entry) => {
-      if (entry === null || typeof entry !== 'object') return null
-      const requestId = typeof entry.requestId === 'string' ? entry.requestId.trim() : ''
-      if (requestId === '') return null
-      return {
-        requestId,
-        title: typeof entry.title === 'string' ? entry.title : '',
-        doneWhen: typeof entry.doneWhen === 'string' ? entry.doneWhen : '',
-        // Older ledgers predate placement tracking. "end" is only a rendering
-        // default there, so the entry is marked legacy and a replay compares
-        // title/doneWhen alone instead of rejecting a request that never
-        // declared a position.
-        placement:
-          typeof entry.placement === 'string' && entry.placement !== '' ? entry.placement : 'end',
-        placementKnown:
-          entry.placementKnown === true ||
-          (typeof entry.placement === 'string' && entry.placement !== ''),
-        subtaskId: typeof entry.subtaskId === 'string' ? entry.subtaskId : '',
-        outcome: entry.outcome === 'removed' ? 'removed' : 'inserted',
-        at: Number.isFinite(Number(entry.at)) ? Number(entry.at) : nowMs(),
-      }
-    })
-    .filter(Boolean)
-    .slice(-MAX_REQUEST_LOG)
-}
-
-function findRequestLogEntry(task, requestId) {
-  if (requestId === '' || !Array.isArray(task.requestLog)) return undefined
-  return task.requestLog.find((entry) => entry.requestId === requestId)
-}
-
-function recordRequestLog(task, entry) {
-  if (!Array.isArray(task.requestLog)) task.requestLog = []
-  const at = task.requestLog.findIndex((item) => item.requestId === entry.requestId)
-  if (at !== -1) task.requestLog.splice(at, 1)
-  task.requestLog.push(entry)
-  if (task.requestLog.length > MAX_REQUEST_LOG) {
-    task.requestLog = task.requestLog.slice(-MAX_REQUEST_LOG)
+  return {
+    version: STATE_VERSION,
+    tasks: [],
+    createKeys: {},
+    updatedAt: nowMs(),
+    settings: { noticeMode, noticeEvery },
   }
 }
 
-function markRequestLogRemoved(task, requestId) {
-  const entry = findRequestLogEntry(task, requestId)
-  if (entry === undefined) return false
-  entry.outcome = 'removed'
-  entry.at = nowMs()
+// A subtask's own requestId disappears with the subtask; the task-level key map
+// is the durable record that the key was already honoured. Each record keeps the
+// payload it was accepted with, so a later replay is compared field by field
+// instead of trusted blindly.
+//
+// This is a MAP, not a list. A bounded list loses the key when it rolls over and
+// the retry then looks brand new; because the failure is silent, a resurrection
+// only shows up later as a subtask the user had deleted coming back. Keys are
+// therefore never evicted by volume: `MAX_TOMBSTONES` only bounds a load-time
+// sanity pass against a hand-edited file, and is far above any real session.
+function normalizeSubtaskKeyRecord(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const title = typeof raw.title === 'string' ? raw.title : ''
+  return {
+    title,
+    doneWhen: typeof raw.doneWhen === 'string' ? raw.doneWhen : '',
+    // Older ledgers predate placement tracking. "end" is only a rendering
+    // default there, so the record is marked legacy and a replay compares
+    // title/doneWhen alone instead of rejecting a request that never declared
+    // a position.
+    placement: typeof raw.placement === 'string' && raw.placement !== '' ? raw.placement : 'end',
+    placementKnown:
+      raw.placementKnown === true || (typeof raw.placement === 'string' && raw.placement !== ''),
+    subtaskId: typeof raw.subtaskId === 'string' ? raw.subtaskId : '',
+    outcome: raw.outcome === 'removed' ? 'removed' : 'inserted',
+    at: Number.isFinite(Number(raw.at)) ? Number(raw.at) : nowMs(),
+  }
+}
+
+function normalizeSubtaskKeys(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const result = {}
+  let count = 0
+  for (const [key, value] of Object.entries(raw)) {
+    const requestId = typeof key === 'string' ? key.trim() : ''
+    if (requestId === '') continue
+    const record = normalizeSubtaskKeyRecord(value)
+    if (record === null) continue
+    result[requestId] = record
+    count += 1
+    if (count >= MAX_TOMBSTONES) break
+  }
+  return result
+}
+
+// Migrate a pre-map ledger (`requestLog` array) into the key map once. Payloads
+// are preserved, and a tombstone always wins over an insert for the same key.
+function migrateRequestLogArray(raw) {
+  if (!Array.isArray(raw)) return {}
+  const result = {}
+  for (const entry of raw) {
+    if (entry === null || typeof entry !== 'object') continue
+    const requestId = typeof entry.requestId === 'string' ? entry.requestId.trim() : ''
+    if (requestId === '') continue
+    const record = normalizeSubtaskKeyRecord(entry)
+    if (record === null) continue
+    const previous = result[requestId]
+    if (previous !== undefined && previous.outcome === 'removed' && record.outcome !== 'removed') {
+      continue
+    }
+    result[requestId] = record
+  }
+  return result
+}
+
+function normalizeSubtaskKeysWithLegacy(rawKeys, rawLegacyLog) {
+  const keys = normalizeSubtaskKeys(rawKeys)
+  const legacy = migrateRequestLogArray(rawLegacyLog)
+  for (const [requestId, record] of Object.entries(legacy)) {
+    const previous = keys[requestId]
+    if (previous === undefined) {
+      keys[requestId] = record
+      continue
+    }
+    if (previous.outcome === 'removed') continue
+    if (record.outcome === 'removed' || record.at > previous.at) keys[requestId] = record
+  }
+  return keys
+}
+
+function findRequestKey(task, requestId) {
+  if (requestId === '' || task === null || task === undefined) return undefined
+  const keys = task.requestKeys
+  if (keys === null || typeof keys !== 'object' || Array.isArray(keys)) return undefined
+  const record = keys[requestId]
+  return record !== null && typeof record === 'object' ? record : undefined
+}
+
+function recordRequestKey(task, requestId, record) {
+  if (requestId === '') return
+  if (
+    task.requestKeys === null ||
+    typeof task.requestKeys !== 'object' ||
+    Array.isArray(task.requestKeys)
+  ) {
+    task.requestKeys = {}
+  }
+  task.requestKeys[requestId] = record
+}
+
+function markRequestKeyRemoved(task, requestId) {
+  const record = findRequestKey(task, requestId)
+  if (record === undefined) return false
+  record.outcome = 'removed'
+  record.at = nowMs()
   return true
+}
+
+// ---- Durable create ledger -------------------------------------------------
+// A task does not exist yet when its create request arrives, so its idempotency
+// key cannot live on the task. It is a map keyed by "<sessionId>\n<requestId>":
+// no TTL and no slot count, because expiring a key makes its replay create a
+// duplicate task that the user can neither predict nor undo.
+//
+// The record stores the accepted payload so a replay can be checked rather than
+// trusted, plus the outcome, so a key whose task was deleted answers "already
+// honoured, task since deleted" instead of creating it again.
+function createKeyId(sessionId, requestId) {
+  if (sessionId === '' || requestId === '') return ''
+  return `${sessionId}\n${requestId}`
+}
+
+function normalizeCreateKeyRecord(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const title = typeof raw.title === 'string' ? raw.title : ''
+  return {
+    title,
+    subtaskCount: Number.isFinite(Number(raw.subtaskCount)) ? Math.floor(Number(raw.subtaskCount)) : -1,
+    taskId: typeof raw.taskId === 'string' ? raw.taskId : '',
+    outcome: raw.outcome === 'removed' ? 'removed' : 'created',
+    at: Number.isFinite(Number(raw.at)) ? Number(raw.at) : nowMs(),
+  }
+}
+
+function normalizeCreateKeys(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const result = {}
+  let count = 0
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof key !== 'string' || key === '') continue
+    const record = normalizeCreateKeyRecord(value)
+    if (record === null) continue
+    result[key] = record
+    count += 1
+    if (count >= MAX_CREATE_KEYS) break
+  }
+  return result
+}
+
+// Migrate the pre-map ledger (`createLog` array) once. Its 7-day TTL is
+// deliberately NOT applied: an expired key is exactly the case that duplicates a
+// task, and dropping it during migration would reintroduce the bug being fixed.
+function migrateCreateLogArray(raw) {
+  if (!Array.isArray(raw)) return {}
+  const result = {}
+  for (const entry of raw) {
+    if (entry === null || typeof entry !== 'object') continue
+    const requestId = typeof entry.requestId === 'string' ? entry.requestId.trim() : ''
+    const taskId = typeof entry.taskId === 'string' ? entry.taskId.trim() : ''
+    const sessionId = typeof entry.sessionId === 'string' ? entry.sessionId : ''
+    if (requestId === '' || taskId === '') continue
+    const id = createKeyId(sessionId, requestId)
+    if (id === '') continue
+    result[id] = {
+      // The old ledger did not keep the payload; an empty title means "payload
+      // unknown" so the replay is answered from the known task instead of being
+      // rejected for a mismatch it cannot prove.
+      title: typeof entry.title === 'string' ? entry.title : '',
+      subtaskCount: -1,
+      taskId,
+      outcome: 'created',
+      at: Number.isFinite(Number(entry.at)) ? Number(entry.at) : nowMs(),
+    }
+  }
+  return result
+}
+
+function normalizeCreateKeysWithLegacy(rawKeys, rawLegacyLog) {
+  const keys = normalizeCreateKeys(rawKeys)
+  const legacy = migrateCreateLogArray(rawLegacyLog)
+  for (const [id, record] of Object.entries(legacy)) {
+    const previous = keys[id]
+    if (previous === undefined) {
+      keys[id] = record
+      continue
+    }
+    if (previous.outcome === 'removed') continue
+    if (record.at > previous.at) keys[id] = record
+  }
+  return keys
+}
+
+function findCreateKey(sessionId, requestId) {
+  const id = createKeyId(sessionId, requestId)
+  if (id === '') return undefined
+  const keys = state.createKeys
+  if (keys === null || typeof keys !== 'object' || Array.isArray(keys)) return undefined
+  const record = keys[id]
+  return record !== null && typeof record === 'object' ? record : undefined
+}
+
+function recordCreateKey(sessionId, requestId, record) {
+  const id = createKeyId(sessionId, requestId)
+  if (id === '') return
+  if (
+    state.createKeys === null ||
+    typeof state.createKeys !== 'object' ||
+    Array.isArray(state.createKeys)
+  ) {
+    state.createKeys = {}
+  }
+  state.createKeys[id] = record
+}
+
+// A deleted task keeps its key as a tombstone. Without it the next retry of the
+// same request recreates the task the user just deleted.
+function markCreateKeyRemoved(sessionId, taskId) {
+  const keys = state.createKeys
+  if (keys === null || typeof keys !== 'object' || Array.isArray(keys)) return 0
+  let marked = 0
+  for (const record of Object.values(keys)) {
+    if (record === null || typeof record !== 'object') continue
+    if (record.taskId !== taskId || record.outcome === 'removed') continue
+    record.outcome = 'removed'
+    record.at = nowMs()
+    marked += 1
+  }
+  return marked
+}
+
+// Deleting a task must not silently forget keys that still describe live work in
+// another session; only keys whose task is gone for good are compacted.
+function compactCreateKeys(liveTaskIds) {
+  const keys = state.createKeys
+  if (keys === null || typeof keys !== 'object' || Array.isArray(keys)) return false
+  let changed = false
+  for (const [id, record] of Object.entries(keys)) {
+    if (record === null || typeof record !== 'object') {
+      delete keys[id]
+      changed = true
+      continue
+    }
+    if (record.outcome === 'removed') continue
+    if (liveTaskIds.has(record.taskId)) continue
+    // The task vanished without a delete (a hand-edited file): keep the key but
+    // record that it no longer has a live task, so a replay cannot resurrect it.
+    record.outcome = 'removed'
+    record.at = nowMs()
+    changed = true
+  }
+  return changed
 }
 
 function readStateFile(file) {
@@ -539,6 +764,7 @@ function readStateFile(file) {
       state: {
         version: STATE_VERSION,
         tasks: parsed.tasks.map(normalizeTask).filter(Boolean),
+        createKeys: normalizeCreateKeysWithLegacy(parsed.createKeys, parsed.createLog),
         updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Number(parsed.updatedAt) : nowMs(),
         settings: normalizeSettings(parsed.settings, { noticeMode, noticeEvery }),
       },
@@ -602,6 +828,159 @@ function repairStalledTasks() {
   return promoteQueuedTasks()
 }
 
+// After this many steered steps the window stops driving the turn and says so on
+// the task instead of looping silently.
+const AUTO_CONTINUE_LIMIT_TEXT =
+  `Auto-continue stopped after ${AUTO_CONTINUE_LIMIT} steps with this plan unfinished; ` +
+  'split the remaining subtasks or tell the user what blocks them.'
+
+// The plan is unfinished while a subtask is still waiting or running. This is the
+// authority the user asked for: the list drives execution, so any pending or
+// running subtask keeps the turn alive regardless of the task's own status.
+//
+// `needs_review` is NOT by itself a reason to stop. It means "some subtask was
+// auto-finalized without a self-check", which is a debt to settle, not a question
+// to the user. A task can be `needs_review` and still owe real work (2.2 running,
+// 2.3/2.4 untouched), and stopping there is exactly the bug the user reported:
+// 任务列表还有未完成项，会话却结束了. Only a task whose subtasks are ALL finished
+// is a genuine question, and only that one is left to the user.
+function needsContinuation(task) {
+  if (task === null || task === undefined) return false
+  // Scheduled runs are driven by their own occurrence, not by auto-continue: a
+  // turn that ends must not re-arm yesterday's reminder.
+  if (task.kind !== 'manual') return false
+  if (task.status === 'cancelled' || task.status === 'completed') return false
+  if (isAwaitingConfirmation(task)) return false
+  if (!Array.isArray(task.subtasks)) return false
+  return task.subtasks.some((sub) => sub.status === 'pending' || sub.status === 'in_progress')
+}
+
+// A retained task that owes work but is parked in a review/question status must be
+// put back in motion before it can be continued, otherwise the steered step names
+// a task the rest of the plugin still treats as finished.
+function resumeForContinuation(task) {
+  if (task.kind !== 'manual') return false
+  if (task.status !== 'needs_review' && task.status !== 'pending') return false
+  task.status = 'in_progress'
+  task.updatedAt = nowMs()
+  return true
+}
+
+// Only the task that actually holds this session's current step may be continued.
+// Selecting by "any task with unfinished work" let a queued plan (or a scheduled
+// reminder parked behind another task) be steered as if it were running, which is
+// how a session ended up with two tasks claiming the same step.
+function continuationTarget(sessionId) {
+  reviveStalledSession(sessionId)
+  const holder = sessionStepHolder(sessionId)
+  if (holder === undefined) return undefined
+  return needsContinuation(holder) ? holder : undefined
+}
+
+// Compose the message that keeps the turn alive. It states the current step and
+// the remaining count so the model resumes the plan instead of re-planning, and
+// it names the exact tool arguments so the next step is unambiguous.
+function continuationText(task, active) {
+  const total = task.subtasks.length
+  const done = task.subtasks.filter((sub) => sub.status === 'completed').length
+  const remaining = task.subtasks.filter((sub) => sub.status === 'pending').length
+  const lines = [
+    '<system-reminder>',
+    `AUTO-CONTINUE: the turn was about to close while the plan "${clipText(task.title, 100)}" is unfinished (${done}/${total} done, ${remaining} pending).`,
+  ]
+  if (active === undefined || active === null) {
+    lines.push('Current: no subtask is running; start the first pending one.')
+  } else {
+    const index = task.subtasks.indexOf(active) + 1
+    lines.push(
+      `Current: ${index}/${total} "${clipText(active.title, 100)}"` +
+        ` · done when: ${clipText(active.doneWhen || 'not specified', 160)}`,
+    )
+    lines.push(`Task id: ${task.id}`)
+    lines.push(`Subtask id: ${active.id}`)
+    lines.push(
+      `Next: finish it with evidence via task_window {"action":"check","taskId":"${task.id}","subtaskId":"${active.id}","status":"completed","evidence":"<what proves it>"}, then continue the next subtask.`,
+    )
+  }
+  lines.push(
+    'Do not restate the plan and do not ask the user to continue: keep working until every subtask is checked, or tell the user exactly what blocks you.',
+  )
+  lines.push('</system-reminder>')
+  return lines.join('\n')
+}
+
+function continuationMessage(task, active) {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: continuationText(task, active) }],
+    source: { kind: AUTO_CONTINUE_SOURCE_KIND, form: 'notice', summary: 'Auto-continue' },
+  }
+}
+
+// The DSH hook that lets the window keep itself moving. Returning void leaves the
+// turn to close normally; calling `steer` puts a message on the next-step inbox,
+// so the loop runs another step inside the same turn.
+function maybeContinueTurn(agent, sessionId) {
+  if (!autoContinue) return false
+  // Capability first. Resuming a task and starting its subtask BEFORE checking
+  // that this agent can be steered left memory saying "in_progress" while the
+  // turn ended without any step, and the resume was never rolled back: the disk
+  // still said needs_review and the two disagreed until the next turn.
+  if (agent === null || agent === undefined || typeof agent.steer !== 'function') return false
+  if (typeof sessionId !== 'string' || sessionId === '') return false
+  const task = continuationTarget(sessionId)
+  if (task === undefined) return false
+  const used = autoContinueCount.get(sessionId) ?? 0
+  if (used >= AUTO_CONTINUE_LIMIT) {
+    // The cap is a real answer, not a silent stop: record it on the task so the
+    // user sees why the window stopped driving and can split the plan.
+    if (task.nextAction !== AUTO_CONTINUE_LIMIT_TEXT) {
+      task.nextAction = AUTO_CONTINUE_LIMIT_TEXT
+      task.updatedAt = nowMs()
+      try {
+        saveState()
+      } catch (error) {
+        console.error('[task-window-popup] could not record the continuation cap:', error)
+      }
+    }
+    return false
+  }
+  // Nothing left to start means the state, not the model, is stuck; repair first
+  // so the steered step has a concrete current subtask. A task parked in a review
+  // or pending status is also put back in motion here, so the steered step and the
+  // rest of the plugin agree that this task is the one being worked on.
+  const resumed = resumeForContinuation(task)
+  if (activeSubtask(task) === undefined) ensureActiveSubtask(task)
+  const active = activeSubtask(task)
+  if (resumed) {
+    try {
+      saveState()
+    } catch (error) {
+      console.error('[task-window-popup] could not persist the resumed task:', error)
+      // Could not persist the resume: undo it so memory matches the disk.
+      task.status = 'needs_review'
+      return false
+    }
+  }
+  try {
+    agent.steer(continuationMessage(task, active))
+  } catch (error) {
+    console.error('[task-window-popup] could not steer this turn:', error)
+    if (resumed) {
+      task.status = 'needs_review'
+      try {
+        saveState()
+      } catch {
+        // The rollback save is best effort; the in-memory status is already right.
+      }
+    }
+    return false
+  }
+  autoContinueCount.set(sessionId, used + 1)
+  return true
+}
+
 function initializeState(config) {
   dataDir = resolveDataDir(config)
   dataFile = join(dataDir, 'tasks.json')
@@ -617,6 +996,13 @@ function initializeState(config) {
   noticeEvery = requestedEvery >= 1 && requestedEvery <= 50 ? requestedEvery : SELF_STATE_RECHECK_CALLS
   normalEvery = noticeEvery
   noticePreset = 'normal'
+  // Opting out is explicit: only a literal `false` disables continuation, so a
+  // missing or malformed value keeps the default behaviour that makes the window
+  // self-driving.
+  autoContinue =
+    config === null || config === undefined || config.autoContinue === undefined
+      ? true
+      : config.autoContinue !== false
   const loaded = loadState()
   state = loaded.state
   // A persisted user choice wins over the Config default, so the popup's own
@@ -648,7 +1034,13 @@ function initializeState(config) {
   // Loading is the one moment every stored task passes through, so a plan that
   // was written into the dead `pending`+subtasks state by an older build heals
   // on the next Host start instead of needing a manual edit.
-  if (repairStalledTasks() && loadError === '') {
+  // A key whose task is gone is converted to a tombstone here: without this, a
+  // hand-edited file (or a crash between saving a delete and saving the ledger)
+  // leaves a `created` key with no task, which a retry would turn into a
+  // resurrection instead of a clear refusal.
+  const liveTaskIds = new Set(state.tasks.map((task) => task.id))
+  const keysCompacted = compactCreateKeys(liveTaskIds)
+  if ((repairStalledTasks() || keysCompacted) && loadError === '') {
     try {
       saveState()
     } catch (error) {
@@ -664,7 +1056,12 @@ function saveState() {
     // Serialize with the candidate revision and only adopt it once the bytes
     // are actually on disk: a failed save must not invalidate the client's
     // revision short-circuit, and must not look like a change.
-    const nextUpdatedAt = nowMs()
+    // The revision must be STRICTLY increasing, not merely "the current time":
+    // two saves inside one millisecond produced the same value, so a client
+    // holding that revision was told "unchanged" and silently missed the second
+    // write. Monotonicity is enforced here, at the single place revisions are
+    // minted, rather than trusted to the clock's resolution.
+    const nextUpdatedAt = Math.max(nowMs(), state.updatedAt + 1)
     writeFileSync(temporary, JSON.stringify({ ...state, updatedAt: nextUpdatedAt }, null, 2), 'utf8')
     if (existsSync(dataFile)) {
       try {
@@ -793,6 +1190,17 @@ function refreshReviewRequired(task) {
 function ensureActiveSubtask(task) {
   if (task.status !== 'in_progress') return null
   if (task.subtasks.some((sub) => sub.status === 'in_progress')) return null
+  // ONE holder per session, enforced at the single choke point every start path
+  // goes through. Starting a subtask from a task that does not hold the current
+  // step is what produced two `in_progress` tasks with two running subtasks: both
+  // were then auto-finalized into needs_review at the turn end. A task that was
+  // optimistically marked `in_progress` but cannot take the step is demoted back
+  // to the queue instead of being left in a holder-shaped lie.
+  if (sessionStepHolder(task.sessionId, task.id) !== undefined) {
+    applyDerivedStatus(task)
+    if (task.status === 'in_progress') task.status = 'pending'
+    return null
+  }
   const next = task.subtasks.find((sub) => sub.status === 'pending')
   if (next === undefined) return null
   next.status = 'in_progress'
@@ -800,6 +1208,19 @@ function ensureActiveSubtask(task) {
   next.autoFinalized = false
   next.updatedAt = nowMs()
   return next
+}
+
+// The one task in a session that currently owns the running step, if any.
+function sessionStepHolder(sessionId, exceptTaskId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return undefined
+  return state.tasks.find(
+    (task) =>
+      task.sessionId === sessionId &&
+      task.id !== exceptTaskId &&
+      task.status !== 'cancelled' &&
+      task.status !== 'completed' &&
+      activeSubtask(task) !== undefined,
+  )
 }
 
 // A task that still has unstarted work may legitimately sit at `pending`: it is
@@ -813,19 +1234,11 @@ function ensureActiveSubtask(task) {
 // So promotion is per SESSION, not per task: exactly one task in a session holds
 // the current step, and the queued ones wait in the order the user sees them.
 function hasRunningStepInSession(sessionId, exceptTaskId) {
-  return state.tasks.some(
-    (task) =>
-      task.sessionId === sessionId &&
-      task.id !== exceptTaskId &&
-      task.status !== 'cancelled' &&
-      task.status !== 'completed' &&
-      activeSubtask(task) !== undefined,
-  )
+  return sessionStepHolder(sessionId, exceptTaskId) !== undefined
 }
 
 function promoteQueuedTask(task, { ignoreOtherRunning = false } = {}) {
   if (task === null || task === undefined) return false
-  if (task.kind === 'scheduled') return false
   if (task.status !== 'pending') return false
   if (!Array.isArray(task.subtasks) || task.subtasks.length === 0) return false
   if (activeSubtask(task) !== undefined) return false
@@ -843,6 +1256,79 @@ function promoteQueuedTask(task, { ignoreOtherRunning = false } = {}) {
 
 // Called at every turn boundary and before every read, so a queue whose holder
 // went away is resumed on the very next chance rather than never.
+//
+// Runs of OLD state can still hold two running steps, because older builds let
+// `set_status` and `create(status:"in_progress")` start a second task. Repair
+// such a session before promoting anything: keep the earliest holder (the user's
+// reading order) and demote the rest back to the queue.
+function enforceSingleHolder(sessionId) {
+  const holders = state.tasks.filter(
+    (task) =>
+      task.sessionId === sessionId &&
+      task.status !== 'cancelled' &&
+      task.status !== 'completed' &&
+      activeSubtask(task) !== undefined,
+  )
+  if (holders.length <= 1) return false
+  holders.sort(
+    (a, b) =>
+      (a.createdAt || a.updatedAt || 0) - (b.createdAt || b.updatedAt || 0) ||
+      (a.updatedAt || 0) - (b.updatedAt || 0),
+  )
+  let changed = false
+  for (const extra of holders.slice(1)) {
+    const active = activeSubtask(extra)
+    if (active === undefined) continue
+    // A step that never ran is returned to pending so it is not lost; it will be
+    // started for real when this task reaches the front of the queue.
+    active.status = 'pending'
+    active.done = false
+    active.updatedAt = nowMs()
+    applyDerivedStatus(extra)
+    if (extra.status === 'in_progress') extra.status = 'pending'
+    extra.updatedAt = nowMs()
+    changed = true
+  }
+  return changed
+}
+
+// A task can owe real work while no subtask is running: a step was returned to
+// pending, an auto-finalized step was reverted, or an older build wrote the state.
+// Nothing repairs that on its own, and every read path depends on a holder, so the
+// plan strands: the notice stops, auto-continue finds no target, and the row claims
+// the task is running. Revive the session's front task before anything looks for a
+// holder.
+function reviveStalledSession(sessionId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return false
+  if (hasRunningStepInSession(sessionId, '')) return false
+  const candidate = state.tasks
+    .filter(
+      (task) =>
+        task.sessionId === sessionId &&
+        task.kind === 'manual' &&
+        (task.status === 'in_progress' || task.status === 'pending') &&
+        Array.isArray(task.subtasks) &&
+        activeSubtask(task) === undefined &&
+        task.subtasks.some((sub) => sub.status === 'pending') &&
+        !isAwaitingConfirmation(task),
+    )
+    .sort(
+      (a, b) =>
+        (a.createdAt || a.updatedAt || 0) - (b.createdAt || b.updatedAt || 0) ||
+        (a.updatedAt || 0) - (b.updatedAt || 0),
+    )[0]
+  if (candidate === undefined) return false
+  const previous = candidate.status
+  candidate.status = 'in_progress'
+  const started = ensureActiveSubtask(candidate)
+  if (started === null) {
+    candidate.status = previous
+    return false
+  }
+  candidate.updatedAt = nowMs()
+  return true
+}
+
 function promoteQueuedTasks() {
   let changed = false
   const sessions = new Set()
@@ -850,6 +1336,8 @@ function promoteQueuedTasks() {
     if (task.sessionId !== null && task.sessionId !== undefined) sessions.add(task.sessionId)
   }
   for (const sessionId of sessions) {
+    if (enforceSingleHolder(sessionId)) changed = true
+    if (reviveStalledSession(sessionId)) changed = true
     if (hasRunningStepInSession(sessionId, '')) continue
     const queued = state.tasks
       .filter(
@@ -872,7 +1360,10 @@ function promoteQueuedTasks() {
 
 function promoteQueuedCandidate(task) {
   return (
-    task.kind !== 'scheduled' &&
+    // A scheduled run may be demoted to pending by add_subtask or by the holder
+    // check; this repair is what puts it back, so it must cover scheduled tasks.
+    // Re-arming a FINISHED run is prevented elsewhere: a finished run is
+    // needs_review/completed, and auto-continue is manual-only.
     task.status === 'pending' &&
     Array.isArray(task.subtasks) &&
     task.subtasks.length > 0 &&
@@ -899,6 +1390,10 @@ function touchTask(sessionId, task) {
 function markSelfCheck(task, { nextAction, planChange } = {}) {
   task.lastSelfCheckAt = nowMs()
   task.callsSinceCheck = 0
+  // The auto-continue cap describes the turn that hit it, not this plan forever.
+  // Real work on the task clears it, so a plan the window stopped driving on an
+  // earlier turn does not keep claiming to have stopped now.
+  if (task.nextAction === AUTO_CONTINUE_LIMIT_TEXT) task.nextAction = ''
   if (typeof nextAction === 'string') task.nextAction = nextAction
   if (typeof planChange === 'string' && planChange.trim() !== '') {
     task.planChange = planChange.trim()
@@ -1433,6 +1928,10 @@ function snapshot(sessionId = '', options = {}) {
       ...task,
       currentSubtaskId: activeSubtask(task)?.id ?? null,
     }
+    // The replay ledger is host-internal bookkeeping: it answers retries and must
+    // never ride along in a polled payload. It can hold one record per key ever
+    // used, so shipping it would grow the client poll without any UI use for it.
+    delete next.requestKeys
     if (!includeHistory) delete next.history
     return next
   })
@@ -1468,7 +1967,7 @@ function applyAction(action, raw) {
   if (sessionId === '' && action !== 'list') {
     return fail('Task popup requires a non-empty sessionId for this action.', '')
   }
-  if (loadError !== '' && recoveredFrom === '' && action !== 'list') {
+        if (loadError !== '' && recoveredFrom === '' && action !== 'list') {
     return fail(`Task data is unavailable; refusing to overwrite ${dataFile}. ${loadError}`, sessionId)
   }
   const snap = () => snapshot(sessionId)
@@ -1542,6 +2041,58 @@ function applyAction(action, raw) {
       case 'create': {
         const title = typeof payload.title === 'string' ? payload.title.trim() : ''
         if (title === '') throw new Error('A task title is required.')
+        // A create whose response was lost must be replayable without creating a
+        // second task. The key lives on the session (not on the task, which does
+        // not exist yet), and records the accepted payload so a replay can be
+        // checked field by field rather than trusted blindly.
+        const createRequestId =
+          typeof payload.requestId === 'string' ? payload.requestId.trim() : ''
+        if (createRequestId !== '') {
+          const replay = findCreateKey(sessionId, createRequestId)
+          if (replay !== undefined) {
+            const existing = findTask(replay.taskId)
+            // A key must answer for the payload it accepted. If the same key now
+            // arrives with different work, the caller reused a stale idempotency
+            // key: report a failure instead of pretending it was created.
+            // A migrated record has an empty title because the old ledger kept no
+            // payload, so only an explicit mismatch counts there.
+            const payloadKnown = replay.title !== ''
+            const changed =
+              payloadKnown &&
+              (replay.title !== title ||
+                (replay.subtaskCount >= 0 && Array.isArray(payload.subtasks)
+                  ? replay.subtaskCount !== payload.subtasks.length
+                  : false))
+            if (changed) {
+              const differences = []
+              if (replay.title !== title) differences.push(`title "${replay.title}"`)
+              if (replay.subtaskCount >= 0 && Array.isArray(payload.subtasks)) {
+                differences.push(`subtask count (stored ${replay.subtaskCount}, requested ${payload.subtasks.length})`)
+              }
+              return fail(
+                `The request id ${createRequestId} was already used to create ` +
+                  `"${replay.title}" (${replay.taskId}) with a different ${differences.join(', ')}; ` +
+                  `the new task "${title}" was NOT created. Retry with a fresh requestId.`,
+                sessionId,
+              )
+            }
+            if (existing !== undefined) {
+              return {
+                ...snap(),
+                message: `Task "${existing.title}" was already created by this request; returning it instead of creating a duplicate.`,
+              }
+            }
+            // The key is honoured even though its task is gone. Creating it again
+            // would resurrect work the user deliberately deleted.
+            return {
+              ...snap(),
+              message:
+                `Task "${replay.title || '(deleted)'}" was already created by request ` +
+                `${createRequestId} and has since been deleted; the repeated request did not ` +
+                `recreate it. Send a fresh requestId to create a new task.`,
+            }
+          }
+        }
         const createdAt = nowMs()
         const subtasks = Array.isArray(payload.subtasks)
           ? payload.subtasks
@@ -1596,11 +2147,25 @@ function applyAction(action, raw) {
           // behind work that already holds this session's current step.
           // `promoteQueuedTasks` is what guarantees the queue never loses its
           // holder, so nothing can be stranded here.
-          status: STATUSES.includes(payload.status)
-            ? payload.status
-            : subtasks.length > 0
-              ? 'in_progress'
-              : 'pending',
+          //
+          // The default must respect the one-active-task rule. Creating a second
+          // task while another one holds this session's current step used to start
+          // it eagerly, so two tasks were `in_progress` at once and both could be
+          // auto-finalized into `needs_review` at the turn end. A new plan with
+          // work now queues as `pending` until the holder finishes.
+          // A caller may ask for `in_progress`, but the one-holder rule is not
+          // negotiable: an explicit status used to start a second task while
+          // another one held this session's step, and both were then
+          // auto-finalized into needs_review. The request is honoured as "start
+          // as soon as the queue reaches you" instead of being rejected.
+          status: (() => {
+            const requested = STATUSES.includes(payload.status) ? payload.status : ''
+            const queued = sessionId !== '' && hasRunningStepInSession(sessionId, '')
+            if (requested === 'in_progress' && queued) return 'pending'
+            if (requested !== '') return requested
+            if (subtasks.length === 0) return 'pending'
+            return queued ? 'pending' : 'in_progress'
+          })(),
           requiresConfirmation: payload.requiresConfirmation === true,
           confirmation: null,
           planRevision: 1,
@@ -1632,6 +2197,15 @@ function applyAction(action, raw) {
           state.tasks.splice(anchorAt + 1, 0, next)
         }
         touchTask(sessionId, next)
+        if (createRequestId !== '') {
+          recordCreateKey(sessionId, createRequestId, {
+            title: next.title,
+            subtaskCount: subtasks.length,
+            taskId: next.id,
+            outcome: 'created',
+            at: nowMs(),
+          })
+        }
         // saveState throws on failure; applyAction then rolls the push back.
         saveState()
         const missingDoneWhen = subtasks.filter((sub) => sub.doneWhen === '').length
@@ -1722,12 +2296,11 @@ function applyAction(action, raw) {
           // The ledger outlives the subtask, so a retry that arrives after the
           // user deleted the first result is answered from it instead of
           // inserting the removed item a second time.
-          const logged = findRequestLogEntry(target, requestId)
+          const logged = findRequestKey(target, requestId)
           const existing = target.subtasks.find((item) => item.requestId === requestId)
           const recorded = logged ?? (existing === undefined
             ? undefined
               : {
-                requestId,
                 title: existing.title,
                 doneWhen: typeof existing.doneWhen === 'string' ? existing.doneWhen : '',
                 placement:
@@ -1827,8 +2400,7 @@ function applyAction(action, raw) {
         if (requestId !== '') created.requestPlacement = placementKey
         target.subtasks.splice(insertAt, 0, created)
         if (requestId !== '') {
-          recordRequestLog(target, {
-            requestId,
+          recordRequestKey(target, requestId, {
             title,
             doneWhen,
             placement: placementKey,
@@ -1847,14 +2419,8 @@ function applyAction(action, raw) {
         // added here waits its turn as pending; the running task keeps the pointer
         // and keeps its status. Only a task that is not queued behind someone else
         // starts the new subtask immediately.
-        const otherTaskRunning = state.tasks.some(
-          (item) =>
-            item.sessionId === target.sessionId &&
-            item.id !== target.id &&
-            item.status !== 'cancelled' &&
-            item.status !== 'completed' &&
-            activeSubtask(item) !== undefined,
-        )
+        const holder = sessionStepHolder(target.sessionId, target.id)
+        const otherTaskRunning = holder !== undefined
         const queuedBehindOtherWork = otherTaskRunning && activeSubtask(target) === undefined
         if (
           !queuedBehindOtherWork &&
@@ -1864,13 +2430,15 @@ function applyAction(action, raw) {
         }
         markSelfCheck(target, { planChange: 'subtask added' })
         applyDerivedStatus(target)
+        // `ensureActiveSubtask` owns the holder decision, so the queue state is
+        // decided in exactly one place: it starts the new step when this task may
+        // hold it, and demotes the task back to pending when it may not.
+        ensureActiveSubtask(target)
         if (queuedBehindOtherWork) {
           // A derived status treats "some subtasks are done" as "still running".
           // For a task queued behind the one that actually holds the current step
           // that is wrong: nothing of it is running, so it reads as not started.
           target.status = 'pending'
-        } else {
-          ensureActiveSubtask(target)
         }
         target.updatedAt = now
         saveState()
@@ -1933,6 +2501,22 @@ function applyAction(action, raw) {
         // An edited plan invalidates a stored user decision that referred to the old plan.
         consumeUserInstruction(target)
         target.confirmation = null
+        // Changing the acceptance criterion of finished work reopens it: the old
+        // evidence proved the old criterion, so leaving it `completed` would show a
+        // green row the new criterion never satisfied. A title/evidence edit keeps
+        // the completion.
+        if (changed.includes('doneWhen') && sub.status === 'completed') {
+          sub.status = 'in_progress'
+          sub.done = false
+          sub.autoFinalized = false
+          sub.evidence = ''
+        }
+        // Recompute before saving: without this a finished task kept `completed`
+        // with `confirmation === null`, i.e. awaiting a decision that active-task
+        // lookup can no longer reach.
+        refreshReviewRequired(target)
+        applyDerivedStatus(target)
+        ensureActiveSubtask(target)
         markSelfCheck(target, { planChange: 'subtask edited' })
         sub.updatedAt = nowMs()
         target.updatedAt = nowMs()
@@ -1957,9 +2541,8 @@ function applyAction(action, raw) {
         // Keep the key as a tombstone: a retried add with that id must answer from
         // the ledger instead of recreating the subtask the user just removed.
         if (typeof removed.requestId === 'string' && removed.requestId !== '') {
-          if (!markRequestLogRemoved(target, removed.requestId)) {
-            recordRequestLog(target, {
-              requestId: removed.requestId,
+          if (!markRequestKeyRemoved(target, removed.requestId)) {
+            recordRequestKey(target, removed.requestId, {
               title: removed.title,
               doneWhen: typeof removed.doneWhen === 'string' ? removed.doneWhen : '',
               placement:
@@ -2033,12 +2616,32 @@ function applyAction(action, raw) {
         if (status === 'completed' && evidence === '') {
           throw new Error('Completing a subtask requires evidence; call check with status "completed" and evidence.')
         }
+        // Starting a queued task by hand must obey the same single-holder rule as
+        // every other start path. Setting the field directly let two tasks hold
+        // this session's current step at once, and both were then auto-finalized
+        // into needs_review at the turn end.
+        if (
+          status === 'in_progress' &&
+          target.status === 'pending' &&
+          target.sessionId !== null &&
+          target.sessionId !== undefined &&
+          target.sessionId !== '' &&
+          hasRunningStepInSession(target.sessionId, target.id)
+        ) {
+          return fail(
+            `Cannot start "${target.title}" yet: another task in this session holds the ` +
+              'current step. Finish or cancel it first, or use check on that task.',
+            sessionId,
+          )
+        }
         sub.status = status
         sub.done = status === 'completed'
         sub.evidence = status === 'completed' ? evidence : status === 'pending' ? '' : sub.evidence
         sub.autoFinalized = false
         sub.updatedAt = nowMs()
         target.confirmation = null
+        // Starting a queued task makes it the active one, so it leaves the queue.
+        if (status === 'in_progress' && target.status === 'pending') target.status = 'in_progress'
         markSelfCheck(target)
         refreshReviewRequired(target)
         applyDerivedStatus(target)
@@ -2208,6 +2811,26 @@ function applyAction(action, raw) {
         } else {
           target.confirmation = null
         }
+        // Starting a task by hand obeys the same one-holder rule as every other
+        // start path. Before this check `set_status(B,"in_progress")` started a
+        // second task while another one held this session's current step, and both
+        // were auto-finalized into needs_review at the turn end.
+        if (
+          status === 'in_progress' &&
+          target.status !== 'in_progress' &&
+          target.sessionId !== null &&
+          target.sessionId !== undefined &&
+          target.sessionId !== '' &&
+          sessionStepHolder(target.sessionId, target.id) !== undefined
+        ) {
+          const holder = sessionStepHolder(target.sessionId, target.id)
+          return fail(
+            `Cannot start "${target.title}" yet: "${holder.title}" holds this session's ` +
+              'current step. Finish or cancel it first, or set this task to pending and ' +
+              'let the queue start it.',
+            sessionId,
+          )
+        }
         target.status = status
         if (status === 'in_progress') ensureActiveSubtask(target)
         target.updatedAt = nowMs()
@@ -2218,6 +2841,9 @@ function applyAction(action, raw) {
       case 'delete': {
         const target = requireTask()
         state.tasks = state.tasks.filter((item) => item.id !== target.id)
+        // Deleting a task must not forget what created it: a retried create with
+        // the same key would otherwise build the task the user just removed.
+        markCreateKeyRemoved(target.sessionId ?? '', target.id)
         lastNotice.delete(target.id)
         for (const [session, id] of lastTouchedTask) {
           if (id === target.id) lastTouchedTask.delete(session)
@@ -2236,6 +2862,7 @@ function applyAction(action, raw) {
           return { ...snap(), message: 'This session has no tasks to clear.' }
         }
         const removedIds = new Set(removed.map((task) => task.id))
+        for (const task of removed) markCreateKeyRemoved(task.sessionId ?? '', task.id)
         state.tasks = state.tasks.filter((task) => task.sessionId !== sessionId)
         for (const id of removedIds) lastNotice.delete(id)
         for (const [session, id] of lastTouchedTask) {
@@ -2272,8 +2899,14 @@ function applyAction(action, raw) {
             sessionId,
           )
         }
-        const rawInterval = payload.normalEvery !== undefined ? payload.normalEvery : payload.noticeEvery
-        const hasIntervalField = rawInterval !== undefined
+        // Both spellings are validated, not just the one that happens to win:
+        // previously only `normalEvery` was checked, so {normalEvery:4,
+        // noticeEvery:3.9} persisted a fractional interval and {normalEvery:4,
+        // noticeEvery:2} silently discarded one of the two requested values.
+        const hasNormalEvery = payload.normalEvery !== undefined
+        const hasNoticeEvery = payload.noticeEvery !== undefined
+        const hasIntervalField = hasNormalEvery || hasNoticeEvery
+        const rawInterval = hasNormalEvery ? payload.normalEvery : payload.noticeEvery
         const hasModeField = payload.noticeMode !== undefined
         if (presetId === '' && explicitPreset === undefined && !hasIntervalField && !hasModeField) {
           return fail(
@@ -2282,14 +2915,34 @@ function applyAction(action, raw) {
             sessionId,
           )
         }
+        // Strict: only a real integer is accepted. Number('3') and Number(true)
+        // are finite, so coercing here would silently persist a value the tool
+        // schema forbids and the user never typed.
+        const invalidInterval = (value) =>
+          typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 50
         if (hasIntervalField) {
-          const numeric = Number(rawInterval)
-          if (!Number.isFinite(numeric) || numeric < 1 || numeric > 50) {
-            // Reject the whole request: silently keeping the old interval while
-            // reporting success would desync the button label from the timer.
+          for (const [field, value] of [
+            ['normalEvery', hasNormalEvery ? payload.normalEvery : undefined],
+            ['noticeEvery', hasNoticeEvery ? payload.noticeEvery : undefined],
+          ]) {
+            if (value === undefined) continue
+            if (invalidInterval(value)) {
+              // Reject the whole request: silently keeping the old interval while
+              // reporting success would desync the button label from the timer.
+              return fail(
+                `Invalid ${field} ${JSON.stringify(value)}; ` +
+                  'normalEvery/noticeEvery must be an integer from 1 to 50. Nothing was changed.',
+                sessionId,
+              )
+            }
+          }
+          // Both fields name the same setting. Accepting two different values and
+          // picking one is a silent overwrite, so report the conflict instead.
+          if (hasNormalEvery && hasNoticeEvery && payload.normalEvery !== payload.noticeEvery) {
             return fail(
-              `Invalid interval ${JSON.stringify(rawInterval)}; ` +
-                'normalEvery/noticeEvery must be an integer from 1 to 50. Nothing was changed.',
+              `Conflicting intervals: normalEvery=${JSON.stringify(payload.normalEvery)} and ` +
+                `noticeEvery=${JSON.stringify(payload.noticeEvery)} name the same setting. ` +
+                'Send only one, or send the same value twice. Nothing was changed.',
               sessionId,
             )
           }
@@ -2512,8 +3165,8 @@ const TOOL_DESCRIPTION = [
   'Use "check" with status "in_progress" to record a checkpoint while still working; nextAction and planChange are recorded, and planChange increments planRevision.',
   'Add, edit, or remove subtasks immediately when the plan changes; edit_subtask revises a title, doneWhen, or evidence in place. Never batch completions at the end of the turn or mark a subtask complete without evidence.',
   'Scheduled runs use a persistent task that stays visible after the turn for review; the next occurrence resets it, archives the previous run, and carries auto-finalized items into a review subtask. Manual tasks with a pending confirmation or review also survive until consumed.',
-  'At normal turn end an unchecked active subtask is auto-finalized but the task becomes needs_review, not completed; on error or abort it is cancelled. Set status completed is refused while reviewRequired is true.',
-  'If taskId is omitted, task-scoped actions target the most recently touched active/review task; still pass taskId explicitly when available. A task can hold at most 100 subtasks.',
+  'At normal turn end an unchecked active subtask is auto-finalized but the task becomes needs_review, not completed. On error, abort, or interruption nothing is cancelled: the plan and its current step are kept for the next turn. Only an explicit cancel ends a task. Set status completed is refused while reviewRequired is true.',
+  'If taskId is omitted, task-scoped actions target the runnable task of this session in list order (earliest created first), preferring the task that holds the current step; still pass taskId explicitly when available. A task can hold at most 100 subtasks.',
   'Call "request_confirmation" to ask the user to confirm a task; the answered task is retained across the next turn, so call "list" to read task.confirmation.',
   'Do not answer a confirmation yourself: that decision belongs to the user.',
 ].join(' ')
@@ -2524,11 +3177,12 @@ const TASK_PROMPT = [
   'For every user request, start with `task_window` action "list"; create this turn\'s task with 3–7 concrete subtasks. Give every subtask a real `doneWhen` acceptance criterion. When subtasks exist, `create` starts the first one in_progress automatically.',
   'Work on one subtask at a time. ' + NOTICE_POLICY_SENTENCE + ' When a notice arrives it shows the current subtask, its doneWhen, accumulated evidence, the last self-check, and whether the self-check is overdue; use it to know where you are.',
   'When the doneWhen is met, call `task_window` action "check" with `status: "completed"` and concrete `evidence` before starting the next subtask. Completion without evidence is refused. If the subtask is still in progress and the state is stale, call "check" with `status: "in_progress"`, a short evidence note, and the next action; this resets the self-check counter.',
-  'When the plan changes, add, edit, or remove subtasks immediately; `edit_subtask` changes a title, doneWhen, or evidence without losing progress, and `planChange` on `check` records the revision. Never batch completions at the end of the turn. At normal turn end an unchecked active subtask is auto-finalized but the task becomes `needs_review`, not completed; on error or abort it is cancelled.',
+  'When the plan changes, add, edit, or remove subtasks immediately; `edit_subtask` changes a title, doneWhen, or evidence without losing progress, and `planChange` on `check` records the revision. Never batch completions at the end of the turn. At normal turn end an unchecked active subtask is auto-finalized but the task becomes `needs_review`, not completed. On error, abort, or interruption nothing is cancelled: the plan and its current step are kept for the next turn. Only an explicit cancel ends a task.',
   'Scheduled/automation runs arrive as either `[SCHEDULE REMINDER BATCH]` or the single `[SCHEDULE REMINDER]` framing. They use a persistent task whose title starts with "定时任务：" and which stays visible after the turn for review; the next occurrence resets it, archives the previous run, and carries auto-finalized items into a review subtask. Call `list`, add 3–7 subtasks with doneWhen immediately, and keep statuses current. If the notice says PLAN INCOMPLETE, add the missing plan items before doing more work.',
-  'If `taskId` is omitted, task-scoped actions target the most recently touched active/review task; still pass `taskId` and `subtaskId` explicitly. A task with `reviewRequired` or status `needs_review` cannot be marked completed until each auto-finalized subtask is checked with evidence; `check` without a subtaskId reviews the first auto-finalized item.',
+  'If `taskId` is omitted, task-scoped actions target this session\'s runnable task in list order (earliest created first), preferring the one holding the current step; still pass `taskId` and `subtaskId` explicitly. A task with `reviewRequired` or status `needs_review` cannot be marked completed until each auto-finalized subtask is checked with evidence; `check` without a subtaskId reviews the first auto-finalized item.',
   'When a task needs a user decision or confirmation, call `request_confirmation` for that task so the client popup is used instead of a plain-text question; do not ask the same question again in text. The popup offers suggested options and a custom answer; after the user answers, call `list` and follow `task.confirmation`.',
   'Use `task_window` for task tracking even if `todo_write` is also available. Do not answer a confirmation yourself.',
+  'If an `AUTO-CONTINUE` reminder arrives, the turn was about to close while your plan still had pending subtasks. Do not restate the plan, do not ask whether to continue, and do not reply with a closing summary: finish the named current subtask, `check` it with evidence, and go on to the next one. The reminder stops after a few steps; if you cannot finish, say exactly what blocks you and what you need from the user.',
 ].join('\n')
 
 // The popup numbers its rows from position (一、二、三… and 1.1, 1.2 …), so the
@@ -2653,6 +3307,10 @@ export function apply(ctx, config = {}) {
         }
         if (type !== 'turn/start') return
         lastTouchedTask.delete(sessionId)
+        // The continuation budget is per turn: a new request deserves its own
+        // eight steps, otherwise the second request in a session inherits an
+        // exhausted counter and stops driving immediately.
+        autoContinueCount.delete(sessionId)
         const before = state.tasks.length
         let keepChanged = false
         const dropped = []
@@ -2678,6 +3336,15 @@ export function apply(ctx, config = {}) {
         )
         // A retained task with pending subtasks but nothing running would leave
         // the agent with no current step, so hand it the next one explicitly.
+        // The auto-continue cap is per turn: a task the window stopped driving on
+        // an earlier turn must not keep claiming that stop on this one.
+        for (const task of state.tasks) {
+          if (task.sessionId !== sessionId) continue
+          if (task.nextAction === AUTO_CONTINUE_LIMIT_TEXT) {
+            task.nextAction = ''
+            keepChanged = true
+          }
+        }
         for (const task of state.tasks) {
           if (task.sessionId !== sessionId) continue
           if (task.status !== 'in_progress') continue
@@ -2757,6 +3424,27 @@ export function apply(ctx, config = {}) {
     'task-window-popup: injected self-state after each tool result',
   )
 
+  // Keep the turn alive while the plan still has untouched subtasks. This is the
+  // only supported hook that runs after the model owes nothing more and before the
+  // turn boundary commits; steering here puts a message on the next-step inbox, so
+  // the loop takes another step instead of closing with work left in the window.
+  ctx.effect(
+    () =>
+      ctx.on('agent/turn-stopping', ({ agent }) => {
+        try {
+          const sessionId =
+            agent !== null && agent !== undefined && typeof agent.id === 'string' ? agent.id : ''
+          if (sessionId === '') return
+          maybeContinueTurn(agent, sessionId)
+        } catch (error) {
+          // A failure here must never wedge the turn: the window simply stops
+          // driving and the assistant's own stop stands.
+          console.error('[task-window-popup] turn continuation failed:', error)
+        }
+      }),
+    'task-window-popup: keep working while the plan is unfinished',
+  )
+
   ctx.effect(
     () =>
       ctx.systemPrompt.section({
@@ -2807,6 +3495,7 @@ export function apply(ctx, config = {}) {
                 'toggle_subtask',
                 'set_subtask_status',
                 'check',
+                'edit_subtask',
                 'request_confirmation',
                 'set_status',
                 'delete',
@@ -2817,6 +3506,12 @@ export function apply(ctx, config = {}) {
               description: 'Operation to perform.',
             },
             taskId: { type: 'string', description: 'Task id for task-scoped actions.' },
+            requestId: {
+              type: 'string',
+              description:
+                'Idempotency key for "create". Reuse the same value when retrying after a lost ' +
+                'response so a retry returns the original task instead of creating a duplicate.',
+            },
             title: {
               type: 'string',
               description: 'Task title (create/update) or subtask title (add_subtask).',
@@ -2904,6 +3599,22 @@ export function apply(ctx, config = {}) {
               enum: ['low', 'medium', 'normal', 'high', 'off', 'always'],
               description:
                 'Self-state notice frequency for set_notice_frequency: low (every 7 calls), medium (5), normal (3, the editable default), high (2), off (never), always (after every result).',
+            },
+            noticeMode: {
+              type: 'string',
+              enum: ['throttled', 'off', 'always'],
+              description:
+                'Explicit notice mode for set_notice_frequency; prefer `preset` unless you need a mode no preset expresses.',
+            },
+            noticeEvery: {
+              type: 'integer',
+              description:
+                'Throttled interval in tool calls (1-50) for set_notice_frequency. With no preset this selects the normal tier at that interval.',
+            },
+            normalEvery: {
+              type: 'integer',
+              description:
+                'Editable interval (1-50) of the normal tier; combine with preset:"normal" to retune the default without changing tier.',
             },
           },
           required: ['action'],

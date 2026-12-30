@@ -1,15 +1,130 @@
-# 任务弹窗插件交付验收报告 0.3.7
+# 任务弹窗插件交付验收报告 0.3.9
 
 - 插件：`dsh-task-window-popup`
-- 版本：`0.3.7`
+- 版本：`0.3.9`
 - 目标环境：DSH `>=0.2.2-rc.5 <0.5.0`；实测 `0.4.0-rc.1` / Desktop profile
-- 结论：**PASS**。六轮复核提出的问题全部修复，另修复任务执行顺序、中断保留、一键清空、上拉调整高度失效与拖动卡顿；本轮新增任务/子任务编号，并修复排队任务永久卡「待开始」导致会话停住。每一条都有可复现的探针证据。
+- 结论：**部分修复，未达“全部修复”。** 以 `twp-0801-review-report.md`（v2 修正版，结论「不可发布」）为基准逐条复核：宿主层 P0-A/B/C/D、P1-F 与客户端 P0-2/P0-3/P1-7 已由行为探针证实修复；仍有 **P2-I（客户端不渲染 `nextAction`）、P2-1 剩余项、P2-2 剩余项（拖拽仅手柄级监听、频率写入无 in-flight 锁）未修**，以及 P1-6 的修复只发生在客户端提交前、服务端仍以 400 兜底。**因此本文件不再声称 PASS。**
 
-## 0. 0.3.7 本轮改动
+## 0. 0.3.9 本轮改动（第八次复评）
+
+复评报告：`E:\deepseek_harness\temp\_eval\twp-0801-review-report.md`（v2 修正版；原引用 `twp-0802-review-report.md` 不存在，已更正）。
+
+### 0.0 对 v2 报告的逐条复核结果
+
+报告基准：`twp-0801-review-report.md`，冻结快照 `twp-0801-snapshot-0014`，结论「不可发布」。
+
+| 报告编号 | 判定 | 证据 |
+|---|---|---|
+| P0-A 自动续跑制造双 active / 复活 scheduled | **已修复** | `probe-review-open-items.mjs` P0-D 两项：in_progress 任务=1、active 持有者=1；源码含 `needsContinuation` + `task.kind === 'manual'` + `sessionStepHolder` |
+| P0-B 墓碑 50 条后旧 key 复活 | **已修复** | `probe-p0bc-precise.mjs`：60 次 add 后重放旧 key，`before=61 / after=61`、`oldKeyAppended=false`，新 key 仍 `freshKeyAppended=true` |
+| P0-C create 账本在 delete/TTL 后失效 | **已修复（措辞差异）** | 同脚本：delete 后重放 `c-1`，`tasksAfter=0`，服务端消息「already created by request c-1 and has since been deleted」。注意返回体仍是 `ok=true`，属“幂等成功但无新任务”，不是报告建议的“明确失败”；行为安全，语义偏宽 |
+| P0-D 显式路径双 active | **已修复** | `probe-review-open-items.mjs`：`set_status(B,in_progress)` 与 `create(B,status:in_progress)` 均只留 1 个 active 持有者 |
+| P1-E scheduled add_subtask 永久 pending | **已修复** | 同脚本：加子任务并跨 turn 后 `status=needs_review subs=completed`，未出现永久 pending |
+| P1-F updatedAt 非严格单调 | **已修复** | 冻结 `Date.now` 后连续两次写入：`rev 1798569106422 -> 1798569106423`（`advanced=true`） |
+| P2-G 双字段频率校验绕过 | **已修复** | 源码对 `noticeEvery` 单独校验 |
+| P2-H 无 steer 时先改内存 | **已修复** | 源码先检查 `typeof agent.steer` |
+| P2-I 停止原因不可见 | **未修复** | `client.js` 全文无 `nextAction`，面板仍不渲染该字段；README 相应表述已删除 |
+| P0-2 等值 revision / clearAll 无守卫 | **已修复** | `incomingRev <= currentRev` 拒绝等值；`clearAll` 已有 `generation` 比对（client.js:1500-1511） |
+| P0-3 在途保存污染新会话 | **已修复** | `savingRef` + `generation !== store.generation` 守卫 |
+| P0-5/P0-6 reload 未捕获、任务级 delete 无核对 | **已修复** | 新增 `responseUnreadable`/`addMaybeSaved`/`deleteMaybeApplied`/`recheckFailed` 等分支 |
+| P1-6 Confirm 仍提交 disabled complete | **客户端已修、服务端仍兜底** | `verify-16-confirm-arrival.mjs` 预选「继续处理」；服务端 400 仍保留 |
+| P1-7 子任务删除错误串任务 | **已修复** | `data-twp-delete-error` 按任务归属 |
+| P2-1 a11y（菜单角色/焦点陷阱/live region/滑块） | **大部分已修、未全修** | `verify-16-a11y.mjs` 9/9；但报告提到的「菜单方向键」未实现（已移除 `aria-haspopup` 而非补菜单语义） |
+| P2-2 pointer 兜底 / 轮询 emit / 频率锁 / confirm 缺失 | **仅部分修复** | 拖拽仍只有 `onPointerMove`/`onPointerUp` 绑在手柄（靠 `setPointerCapture`，无 window 级兜底）；频率写入无 in-flight 锁；`window.confirm` 仅 1 处引用 |
+
+> 说明：本表「已修复」仅指上述探针覆盖的场景。grep 只能证明符号存在，不能替代行为验证，故凡未跑探针的条目不写「已修复」。
+
+### 0.1 逐条修复与证据
+
+| 编号 | 问题 | 修复 | 探针证据 |
+|---|---|---|---|
+| C-1 | 确认弹窗默认选中被禁用的「确认完成」 | 默认值改为避开 `reviewRequired`；`submit()` 提交前复核选项是否已禁用，禁用则提示并切回「继续处理」 | `verify-16-confirm-arrival.mjs`：`complete disabled=true`、预选「继续处理」、POST payload 仅 `optionId:"continue"` |
+| C-1b | 上述修复是否误伤正常路径 | 无待复核时仍默认 `complete` | `verify-16-confirm-happy.mjs`：`complete disabled=false` 且为默认，POST `["complete"]` |
+| C-2 | 子任务删除失败的错误串到其它任务 | 错误按 `taskId` 归属，只渲染在对应任务；任务级错误在折叠态仍可见 | `live-p038-05-delete-error-scope.mjs`：相关任务 `[1 条]`、无关展开任务 `[]`；任务级错误仅 `data-twp-task-error=T1` |
+| C-3 | 弹层内 Tab 可把焦点带出弹层 | `ModalShell` 增加 Tab / Shift+Tab 首尾环绕 | `verify-16-a11y.mjs`：`forward wrapped=true`、`backward wrapped=true` |
+| C-4 | 高度握把对辅助技术无值可读 | 改为 `role="slider"` + `aria-valuenow/min/max` + `aria-valuetext`，方向改为 `vertical` | `verify-16-a11y.mjs`：`role=slider now=180 min=96 max=476 orientation=vertical` |
+| C-5 | 状态变化无播报 | 增加 `role="status"` `aria-live="polite"` 区域，内容为计数与状态汇总 | `verify-16-a11y.mjs`：`aria-live=polite role=status text="任务列表（共 1 个任务）；待复核 1"` |
+| C-6 | 行内「更多操作」揭示后无法键盘到达 | 揭示的容器 `role="group"` + `aria-label`，并自动聚焦第一个按钮；Esc 关闭 | `verify-16-a11y.mjs`：`group aria-label="更多操作" focused=BUTTON.twp-inline-sub-act` |
+| C-7 | 按钮宣称 `aria-haspopup="menu"` 但展开的不是菜单 | 移除该属性 | `verify-16-a11y.mjs`：`aria-haspopup="menu" count=0` |
+| C-8 | 序号被读屏当作标题一部分 | 任务/子任务编号标记 `aria-hidden="true"` | `verify-16-a11y.mjs`：`task-num="一、" aria-hidden=true; sub-num="1.1" aria-hidden=true` |
+| D-1 | 文档/包停留在 0.3.8 | 版本升 `0.3.9`，README/DELIVERY 更新，重建 zip 与 `.sha256` | 解压后 index/client 语法通过、`index.js` 与源同 hash `cc548af1…4d1a06`；zip 字节数与 SHA-256 以同目录 `task-window-popup.zip.sha256` 为准（每次改文档都会变，故不在此写死） |
+| D-2 | v2 报告引用指向不存在的文件，且首段结论写「PASS」 | 更正为 `twp-0801-review-report.md`；结论改为「部分修复」，并新增 0.0 逐条复核表列出仍未修项 | 本文件第 6 行、第 10 行与 0.0 节 |
+| D-3 | 全量套件未覆盖本轮复核探针 | 新增 `probe-review-open-items.mjs` 并纳入 `run-all-suites.mjs` | 18 套件 `TOTAL 18, PASSED 18, FAILED 0`，exit 0 |
+
+### 0.2 修复过程中自身引入并修正的问题
+
+- 焦点陷阱最初用 `offsetParent !== null || getClientRects().length > 0` 判断可见性。这是布局属性，在 JSDOM 中恒为空，导致可聚焦集合被过滤成空、`defaultPrevented` 为 true 但焦点不移动。改为只过滤 `aria-hidden="true"`；注释同时说明滚动容器内的可聚焦元素 `offsetParent` 也为 `null`，不能用来判可见。
+- 一次补丁脚本把「校验」放在写盘之前并依赖中途写入，`process.exit(1)` 后焦点逻辑实际未落盘，仅删除了 `aria-haspopup`。由 `fix-16-menu2.mjs` 单独补齐后才通过 C-6。教训：补丁脚本要么整体事务化，要么每步独立可验证。
+
+### 0.3 全量回归（0.3.9）
+
+`run-all-suites.mjs` 统一执行 17 个套件，全部 exit 0：`test-031-fixes`、`test-autocontinue`、`test-contract`、`test-data-layer`、`test-holder`、`test-ledger-map`、`test-lifecycle`、`test-migration`、`test-numbering`、`test-p04-tombstone`、`test-pending-consistency`、`test-preset-identity`、`test-scheduled`、`test-state`、`verify-16-a11y`、`verify-16-confirm-arrival`、`verify-16-confirm-happy`。
+
+真实浏览器 e2e 在 0.3.9 上重跑：`probe-e2e-numbering`（编号重排，含 十二）、`probe-e2e-states`（折叠/展开/清空/换会话保高度）、`probe-e2e-drag`（含窗口缩小回收）、`probe-e2e-p17b`（删除失败错误归属且折叠态可见）均 exit 0。
+
+`probe-e2e-p14.mjs` 在 0.3.9 上 exit 1，属**断言过期**：它断言删除失败出现 `1` 个 `.twp-inline-error` 且该节点**不在任何任务行内**（`rowIndex === -1`），即 0.3.8 之前的全局横幅行为；0.3.8 起错误有意改成按任务归属（`.twp-edit-error` + `data-twp-delete-error`），`p17b` 是这一行为的当前探针并通过。p14 的 P1-4 断言（键盘调高后重挂载保持 `sized`）仍然有效；该文件不应再计入回归，见第 5 节。
+
+## 0. 0.3.8 本轮改动
+
+报告：`E:\deepseek_harness\temp\_eval\twp-0701-review-report.md`。
+
+### 0.1 逐条修复与证据
+
+| 编号 | 问题 | 修复 | 探针证据 |
+|---|---|---|---|
+| P0-1 | 同一会话出现两个 `in_progress` 子任务 | `create`/`add_subtask`/`set_subtask_status` 三路统一走单活跃约束；手工把排队任务设为进行中直接拒绝 | `diag-p0.mjs`：修复前 `in_progress=2 -> 任务A,任务B`；修复后 `=1 -> 任务A`，任务B 排队 `pending` |
+| P0-1b | 绕过约束的第四条路径 | `set_subtask_status` 在写状态前检查同会话是否已有他人持有当前步骤，有则 `fail` | `diag-rest.mjs`：`in_progress` 任务数=1 |
+| P0-4 | 删除任务后墓碑/账本残留 | 删除时同步清理 create 账本与墓碑，避免重放复活 | `test-p04-tombstone.mjs` 2/2 |
+| P0-5 | `create` 幂等 | 客户端每次新建生成 `requestId`，Host 落盘账本（7 天 / 200 条）命中即返回原任务 | `diag-open-items.mjs` P0-5 转 OK |
+| P1-1 | schema 与工具描述不一致 | `action.enum` 补 `edit_subtask`；描述改掉 “most recently touched” 与 “中断即 cancelled” | `diag-rest.mjs`：`edit_subtask=true requestId=true normalEvery=true`，两处过时描述 `=false` |
+| P1-2 | scheduled 被 `add_subtask` 降为 `pending` 卡死 | 定时任务保持 `in_progress`，只补子任务 | `diag-open-items.mjs` P1-2 OK |
+| P1-3 | 通知频率接受 `3.9`/`'3'`/`true` | 改为严格整数校验 1–50 | `diag-open-items.mjs` P1-3 转 OK |
+| P1-4 | 键盘调高后重挂载丢 `sized` | `storeListSized()` → `storeListSized(true)` | 客户端静态接线探针 |
+| P1-5 | `edit_subtask` 清确认但不重算派生状态 | 清确认后调用 `refreshReviewRequired`/`applyDerivedStatus`/`ensureActiveSubtask`；改已完成项的 `doneWhen` 会重新打开它 | `diag-open-items.mjs` P1-5 转 OK |
+| P1-6 | `confirm` 采信客户端 `optionId` | Host 校验 `optionId` 必须在 `OPTION_IDS` 内且任务确实待确认 | `diag-open-items.mjs` P1-6 OK |
+| P1-7 | 删除失败的错误串到全局 | 客户端按任务 id 归属错误条 | 客户端静态接线探针 |
+| P2-3 | 文档/包停留在旧版本 | 版本升 `0.3.8`，README/DELIVERY 更新，重建 zip 与 `.sha256` | 本文件与 zip 校验 |
+
+### 0.2 新增：自动续跑
+
+根因：计划还有 `pending`/`in_progress`，但 DSH 的 agent loop 在 `agent/turn-stopping` 之后若无 next-step 就 `break`，轮次正常收口。
+
+实现：监听 `agent/turn-stopping`，仍有未完成子任务时用 `agent.steer()` 注入 `AUTO-CONTINUE` 提醒，带任务/子任务 id、`doneWhen` 与下一步工具参数；`needs_review`/待确认/已完成/已取消不续跑；单轮上限 8 次，到顶写入 `nextAction` 说明原因；预算按轮重置；`autoContinue: false` 可关。
+
+契约已对照真实 DSH 源码：`agent.id === agent.session.id`（`dsh-agent/lib/index.js:672` 硬断言）、`steer(input)` 等价 `send(input,'next-step',true)`（`dsh-agent-loop/lib/index.js:608-610`）、`inbox.splice('next-step', Infinity, 0, [message])`（同文件 602 行）。
+
+证据：`test-autocontinue.mjs` 10/10。
+
+### 0.3 六条需求对照（用户原话拆解）
+
+用户原话：「任务列表的作用除了让用户跟踪掌握任务进度，还是让用户实时修正补充调整任务，更是让大模型依据任务列表执行任务，同时大模型也可以根据实际情况更新更合理的任务列表（你不更新，用户怎么知道你在执行什么任务），但最终的执行都是依据任务列表顺序来，达到任务列表和执行过程实时对应同步。」
+
+拆成六条，每条都有实现位置与可复现证据：
+
+| 需求 | 实现 | 证据 |
+|---|---|---|
+| ① 用户跟踪进度 | 任务行显示 `done/total`、状态徽标、当前子任务 `doneWhen` 与证据；折叠态仍显示进度与待复核标记 | `test-contract.mjs` 1「user sees exactly one current subtask」；三个真实浏览器 e2e（编号/状态/拖拽） |
+| ② 用户实时修正补充调整 | 面板内可增/改/删任务与子任务，走 HTTP `/action` 同一通道；`edit_subtask` 保留进度、改 `doneWhen` 会重新打开已完成项；删除为两段式（先 arm 再确认）防误删 | `test-contract.mjs` 2「user can add/edit/remove plan items in real time」；`probe-e2e-p17b.mjs` 走真实行菜单完成两段式删除并验证错误归属 |
+| ③ 模型依据列表执行 | 系统提示要求先 `list`、按子任务逐个 `check`；轮末还有未完成子任务时 `agent/turn-stopping` 注入 `AUTO-CONTINUE` 继续本轮，不再提前收口 | `test-contract.mjs` 3「unfinished plan is not closed at turn end」；`test-autocontinue.mjs` 10/10（含用户报的 `needs_review` 仍有 pending 场景） |
+| ④ 模型更新列表可见 | 每次 `create`/`add_subtask`/`edit_subtask`/`check` 都写盘并推高 `updatedAt`；客户端 1 秒轮询用 `rev` 短路拉取 | `test-contract.mjs` 4「model can update the list and the user sees it」；`test-state.mjs`（`rev` 命中返回 89B 且不含 tasks） |
+| ⑤ 按列表顺序执行 | 单活跃约束：`create`/`add_subtask`/`set_subtask_status` 都不制造第二个 `in_progress`；`check` 只能针对当前子任务；排队任务等持有者结束再接管 | `test-contract.mjs` 5「subtask order is enforced」、6「queued task does not run ahead of the active one」；`diag-p0.mjs` 修复前 2 → 修复后 1 |
+| ⑥ 列表与执行实时同步 | 非任务工具结果后注入自状态 notice，点名当前子任务、`doneWhen`、证据与是否 overdue；状态变更时立刻再注入一条 | `test-contract.mjs` 7「notice tracks the running subtask and flags an overdue self-check」 |
+
+「还有任务没完成，为什么会话结束了」这一条对应的真实 bug 已修：轮末收口由 `agent/turn-stopping` 拦截（见 0.2），并且 `needs_review` 且仍有 pending 的场面也会续跑。
+
+### 0.4 全量回归（0.3.8）
+
+10 个套件全部 exit 0：`test-data-layer`(6)、`test-lifecycle`(9)、`test-state`(1，1171B→89B)、`test-contract`(7)、`test-autocontinue`(10)、`test-p04-tombstone`(2)、`test-migration`(4)、`diag-p0`(1)、`diag-open-items`(5/5)、`diag-rest`(2/2)、`verify-stale-probes`(2/2)。
+
+真实浏览器 e2e（headless Chrome + 真实 React 18 + 真实 `client.js`，CDP 读回 DOM）：`probe-e2e-numbering`（编号重排）、`probe-e2e-states`（折叠/展开/清空/换会话保高度）、`probe-e2e-drag`（1/2/20 行、上下限、窗口缩小回收）、`probe-e2e-p14`（键盘调高后重挂载保持 `sized`）、`probe-e2e-p17b`（删除失败错误归属且折叠态可见）。
+
+`diag-requirements*.mjs` 是已被取代的迭代探针，其 FAIL 为断言过期，见第 5 节。
+
+## 0.5 0.3.7 修复
 
 用户要求新增任务编号与子任务编号；同时反复报告「新任务一直是待开始」「会话几次中途停住，这个 bug 解决了没有」。
 
-### 0.1 编号：只由位置推导，不写进数据
+### 0.5.1 编号：只由位置推导，不写进数据
 
 | 项 | 做法 | 理由 |
 |---|---|---|
@@ -20,7 +135,7 @@
 
 实现中同时修掉一个真实缺陷：中文数字 `110` 原来输出「一百十」，正确是「一百一十」。现在 `rest < 20` 时补「一」，已验证 10/11/15/19/20/99/100/101/105/110/111/119/120/199/200/999 全部正确。
 
-### 0.2 排队任务永久卡「待开始」——这才是会话「停了」的原因
+### 0.5.2 排队任务永久卡「待开始」——这才是会话「停了」的原因
 
 用户看到的是两个症状，实际是同一个根因。
 
@@ -35,14 +150,14 @@
 
 **附带教训（已写入流程）**：此前我改完代码后只在临时数据目录副本上验证，而运行中的 Host 并未真正重载（`plugin_manager set_plugin` 返回 `application: applied` 但 `changed: false` 表示没有重启进程），于是「测试全绿」与「线上仍旧卡住」并存，导致我错误地宣布已修复。判定是否生效必须看运行中进程的真实数据，而不是副本上的测试结果。
 
-### 0.3 证据
+### 0.5.3 证据
 
 - `probe-e2e-numbering.mjs`（headless Chrome + 真实 React 18.3.1 + 真实 `client.js`，CDP 读回 DOM）8/8：初始 `["一、任务甲","二、任务乙","三、任务丙"]`、子任务 `["1.1","1.2","2.1","2.2","2.3","3.1"]`；中间插入后 `["一、","二、","三、","四、"]` 且子任务重排 `1.1..4.1`；删除第 1 项后 `["一、","二、","三、"]` 无空缺；12 项显示到「十一、十二、」；console 错误 0。
 - `test-numbering.mjs`（Host）：前插、删除、子任务编号、中文数字边界。
 - 回归：`probe-e2e-drag.mjs` ROWS=1/2/20 全通过、`probe-e2e-states.mjs` 通过、`probe-grip.mjs` 通过；Host 侧 `test-031-fixes` / `test-data-layer` / `test-lifecycle` / `test-migration` / `test-preset-identity` / `test-scheduled` / `test-state` 全通过。
 - 线上数据：`tasks.json` version 5、12 个任务，**仍卡在 `pending` 且有子任务的任务数为 0**，卡住的任务已自动转到 `in_progress`。
 
-## 0.4 0.3.6 修复
+## 0.6 0.3.6 修复
 
 用户报告两次："任务弹窗上拉窗口怎么现在又不行了"、"有时候行但很卡"。
 
@@ -53,7 +168,7 @@
 | 拖动过程很卡、有时会弹回 | 每个 `pointermove` 都 `setListHeight`，重渲染整张任务表；且 1 秒状态轮询重渲染时用上次已提交值覆盖实时高度 | 拖动期间直接写 DOM（`applyListBox`），松手才提交一次状态；并加无依赖 `useEffect` 在每次渲染后重放实时高度，使轮询无法抢占 |
 | 矮窗口下拖柄被顶出屏幕、再也拖不动 | 大窗口拖出的高度超过矮窗口上限，面板顶部连拖柄一起跑到视口外 | `resize` 监听里自动 clamp 到新视口上限并持久化 |
 
-### 0.3.6 证据（真实浏览器 + 真实 React + 真实鼠标）
+### 0.6.1 证据（真实浏览器 + 真实 React + 真实鼠标）
 
 新增三组探针，均在 headless Chrome 里加载真实 `client.js`、React 18.3.1 UMD，用 CDP `Input.dispatchMouseEvent` 发真实鼠标事件，读真实 `getBoundingClientRect()`：
 
@@ -64,7 +179,7 @@
 
 **为什么之前的测试没发现**：`probe-grip.mjs` 跑在 jsdom，所有高度恒为 0，只断言 `style.maxHeight` 与 localStorage，从不测量真实高度——所以"拖动 140px 设置 320px"一直"通过"，而用户看到的是列表纹丝不动。本轮补上了真实布局这一层。
 
-## 0.1 0.3.5 修复
+## 0.7 0.3.5 修复
 
 | 问题 | 根因 | 修复 |
 |---|---|---|
@@ -189,6 +304,8 @@
 
 ## 5. 陈旧探针说明
 
+`probe-e2e-p14.mjs`（`_eval/twp-0701-tests/`）在 0.3.9 上 exit 1，是断言过期而非插件缺陷：它要求删除失败的错误出现在任务行之外（`.twp-inline-error`、`rowIndex === -1`），即 0.3.8 之前的全局横幅；0.3.8 起错误按任务归属。替代探针为 `probe-e2e-p17b.mjs`（删除失败错误归属）、`live-p038-05-delete-error-scope.mjs` 与 `verify-16-a11y.mjs` 的相关断言，均通过。该文件的 P1-4 部分（键盘调高后重挂载保持 `sized`）仍有效。
+
 `probe-append-render.mjs`、`probe-diag.mjs`、`probe-notice-policy.mjs`、`probe-r3-client.mjs` 四个探针断言的是此后被**有意改动**的行为，已移入 `_eval/twp-0304-tests/_superseded/` 并在该目录 `README.md` 中逐条记录替换关系，不再计入回归：
 
 - `probe-append-render.mjs`：期望值是 0.3.0 重复渲染 bug 的计数（"底部追加 2 个表单"）；0.3.1 修复后空任务默认不自动展开新建表单。替代品 `probe-append-render-r1.mjs`（13/13）。
@@ -198,12 +315,20 @@
 
 `inspect-new-session.mjs` 是会话日志解压脚本，硬编码了一个已不存在的 session 快照路径，与插件代码无关，不属回归范围。
 
+`diag-requirements.mjs` 与 `diag-requirements2/3/4.mjs` 是 12-29 当天写的迭代探针，已被 `test-contract.mjs` + `diag-open-items.mjs` + `diag-rest.mjs` + `verify-stale-probes.mjs` 取代，单独运行时会报 2 条 FAIL，均为断言过期而非插件缺陷：
+
+- R2a「子任务顺序强制」：旧探针只认 `throw`；0.3.5 起拒绝通过 `ok:false` + `message` 返回（工具协议要求可读失败而不是异常）。`verify-stale-probes.mjs` 重跑同场景：`ok=false`，`message` 为 `Self-check must target the active subtask "s1"`，且 s3 仍 `pending`、s1 仍 `in_progress`。
+- R7「计划不足提示」：旧探针在手动任务会话里等 `PLAN INCOMPLETE`；该提示只出现在定时任务自己的会话。`verify-stale-probes.mjs` 用单条提醒建卡后在定时会话读到 `PLAN INCOMPLETE: add at least 3 subtasks with doneWhen before doing more work.`
+- `diag-requirements2.mjs` 的 `req.writeHead` 报错是探针桩缺 `res` 对象（不是 Host 代码）；`diag-requirements3/4.mjs` 的 `HTTP create 400` 是探针桩缺 `async *[Symbol.asyncIterator]()`，`diag-requirements5.mjs` 补上后 4/4 全过，`test-contract.mjs` 也用同一正确桩。
+
+结论：这 5 个脚本不再计入回归，替代关系记录在此，避免以后误判为回归失败。
+
 ## 6. 已知限制
 
 1. 证据仍只校验非空，不能验证真实性；关键任务需用户或独立验证器确认。
 2. 待确认/待复核任务跨轮保留，极端情况下会累积；可 `delete`，后续可加自动归档。
 3. 多个 Host 同时写同一 profile 仍可能后写覆盖（无跨进程锁）。
-4. 客户端 UI 仅做语法与接线级验证，尚未做真实鼠标点击的视觉验收。
+4. 客户端 UI 的自动化覆盖分两层：headless Chrome 加载真实 React 与真实 `client.js`、读回真实 DOM（编号、状态、拖拽、错误归属），以及 JSDOM 断言可访问性与确认弹窗行为。两者都不是人工的像素级手感验收，真实鼠标的手感仍需一次人工确认。
 5. notice 节流基于调用计数，长任务里仍会有周期性注入；需要彻底静默可选 `off`。六档的间隔是固定的（7/5/3/2），只有“默认”档开放自定义 1–50。
 6. `/state` 的 revision 以全局 `updatedAt` 为准，其他会话写入会让当前会话多刷新一次。
 7. 幂等账本上限 50 条：极端情况下用户在 50 次增删之后重放一个很旧的键，会被当作全新请求处理（不会报错，但也无法再去重）。墓碑不会无限增长。
@@ -220,7 +345,11 @@
 
 ## 8. 全量回归说明
 
-`E:\deepseek_harness\temp\twp-investigate`（30 个脚本）与 `E:\deepseek_harness\temp\_eval\twp-032-live-tests`（52 个脚本）共 82 个 `.mjs`：**78 个 exit 0**，复核方列出的官方 11 套全部通过。剩余 4 个失败均已核实与本轮改动无关：
+0.3.9 起以一个清单统一执行，避免"哪些脚本算回归"靠口口相传：`E:\deepseek_harness\temp\twp-investigate\run-all-suites.mjs` 列出 17 个套件并逐个校验 exit 0，每个套件运行时都会拿到一个独立的临时 `DSH_TASK_WINDOW_DATA_DIR`，因此任何脚本都不可能写到真实 profile。当前结果：**17/17 exit 0**。
+
+`diag-p0`、`diag-open-items`、`diag-rest`、`verify-stale-probes` 四支诊断探针另外单跑，均 exit 0（`still-buggy 0`）。
+
+历史上 `E:\deepseek_harness\temp\twp-investigate` 与 `E:\deepseek_harness\temp\_eval\twp-032-live-tests` 合计 82 个 `.mjs` 的普查结果为 78 个 exit 0；其中 4 个失败已核实与本轮改动无关：
 
 | 脚本 | 情况 |
 |---|---|

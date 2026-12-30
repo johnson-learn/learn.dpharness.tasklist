@@ -51,6 +51,7 @@ window.__ModuleLoader__.load({
       addConfirmedSaved: '上次新增已保存。',
       addNotSaved: '上次新增未生效，可以重新提交。',
       deleteMaybeApplied: '上次删除可能已生效，正在核对…',
+      recheckFailed: '核对失败，当前状态未知：',
       retrySafe: '可以重试。',
       checkBeforeRetry: '请先确认列表，再决定是否重新提交。',
       deleteRunningHint: '这是当前进行中的子任务，删除后会自动开始下一项。',
@@ -110,6 +111,8 @@ window.__ModuleLoader__.load({
       optCustomShort: '自定义',
       customPlaceholder: '例如：先等待接口联调，明天再确认。',
       customRequired: '请填写自定义内容。',
+    optionUnavailable: '该选项当前不可用，已切换到「继续处理」。',
+    statusChanged: '任务状态已更新：{text}',
       later: '稍后',
       submitting: '提交中…',
       submitConfirm: '提交确认',
@@ -159,6 +162,7 @@ window.__ModuleLoader__.load({
       addConfirmedSaved: 'The previous add was saved.',
       addNotSaved: 'The previous add did not apply; it is safe to submit again.',
       deleteMaybeApplied: 'The previous delete may have applied; checking…',
+      recheckFailed: 'Check failed, so the current state is unknown:',
       retrySafe: 'It is safe to retry.',
       checkBeforeRetry: 'Check the list before submitting again.',
       deleteRunningHint: 'This is the running subtask; the next one starts automatically.',
@@ -219,6 +223,8 @@ window.__ModuleLoader__.load({
       optCustomShort: 'Custom',
       customPlaceholder: 'For example: wait for the API, then confirm tomorrow.',
       customRequired: 'Write your custom answer first.',
+    optionUnavailable: 'That option is not available right now; switched to "keep working".',
+    statusChanged: 'Task list updated: {text}',
       later: 'Later',
       submitting: 'Submitting…',
       submitConfirm: 'Submit',
@@ -655,6 +661,14 @@ window.__ModuleLoader__.load({
 }
 .twp-edit-textarea { resize: vertical; min-height: 38px; font-family: inherit; }
 .twp-edit-error { font-size: 10px; line-height: 14px; color: var(--dsw-alias-state-error-primary); }
+/* A task-level failure sits between the row and its sub list, indented like the
+   sub rows so it reads as belonging to that task in both states. */
+.twp-inline-task-error { padding: 2px 0 2px 26px; }
+.twp-sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  appearance: none;
+}
 .twp-edit-actions { display: flex; gap: 6px; }
 .twp-edit-row-new { padding-top: 2px; }
 .twp-inline-add {
@@ -803,6 +817,7 @@ window.__ModuleLoader__.load({
         seenAwaiting: new Set(),
         initialized: false,
         fetching: false,
+        refreshQueued: false,
         timer: null,
         sessionId: '',
         generation: 0,
@@ -855,8 +870,48 @@ window.__ModuleLoader__.load({
           store.notify()
         },
 
+        // Awaitable, non-coalesced re-read for the "did my ambiguous write land?"
+        // paths. `refresh()` is a poll helper: it drops or coalesces requests, so a
+        // caller that must observe the post-write host state needs this one.
+        async reload() {
+          store.refreshQueued = false
+          while (store.fetching) {
+            await new Promise((resolve) => {
+              setTimeout(resolve, 20)
+            })
+          }
+          store.fetching = true
+          const generation = store.generation
+          try {
+            const response = await fetch(store.stateUrl(), { cache: 'no-store' })
+            const body = await response.json().catch(() => null)
+            if (!response.ok || body === null || body.ok !== true) {
+              throw new Error((body && body.message) || `HTTP ${response.status}`)
+            }
+            if (generation !== store.generation) return false
+            if (body.unchanged === true) {
+              store.emit({ loading: false, error: null, loadError: body.loadError || '' })
+              return true
+            }
+            // A body at the displayed revision is not a failed re-read: it means
+            // the local copy is already the post-write state, which is what the
+            // caller asked for. `apply` drops it and keeps the newer local rows.
+            store.apply(body)
+            return true
+          } finally {
+            store.fetching = false
+          }
+        },
+
         async refresh() {
-          if (store.fetching) return
+          // A refresh requested while one is already in flight is not dropped;
+          // it is remembered and replayed by the `finally` below. Dropping it made
+          // the "re-read the host after an ambiguous write" path a silent no-op,
+          // because the 1s poll was almost always in flight at that moment.
+          if (store.fetching) {
+            store.refreshQueued = true
+            return
+          }
           store.fetching = true
           const generation = store.generation
           try {
@@ -880,11 +935,42 @@ window.__ModuleLoader__.load({
             }
           } finally {
             store.fetching = false
-            if (generation !== store.generation) void store.refresh()
+            if (generation !== store.generation) {
+              store.refreshQueued = false
+              void store.refresh()
+            } else if (store.refreshQueued) {
+              store.refreshQueued = false
+              void store.refresh()
+            }
           }
         },
 
-        apply(body) {
+        apply(body, options) {
+          // Revision guard. A poll in flight when a mutation is committed can
+          // deliver a snapshot older than the one the mutation already applied
+          // (`clear_all` resurrected deleted tasks this way). The host stamps a
+          // monotonic `updatedAt` on every write, so a body that does not advance
+          // the revision carries nothing this client is missing.
+          //
+          // Equal revisions are only accepted for a mutation response, which is
+          // the host state right after this client's own write. A poll at the
+          // displayed revision is dropped: accepting it re-applied a snapshot
+          // taken just before a delete or `clear_all` and put the rows back.
+          const allowEqualRevision =
+            options !== null &&
+            typeof options === 'object' &&
+            options.allowEqualRevision === true
+          const incomingRev = Number(body && body.updatedAt) || 0
+          const currentRev = Number(store.state.updatedAt) || 0
+          if (incomingRev > 0 && currentRev > 0) {
+            const stale = allowEqualRevision
+              ? incomingRev < currentRev
+              : incomingRev <= currentRev
+            if (stale) {
+              store.emit({ loading: false, error: null })
+              return false
+            }
+          }
           const tasks = Array.isArray(body.tasks) ? body.tasks : []
           const awaiting = Array.isArray(body.awaiting) ? body.awaiting : []
           const previous = store.state
@@ -929,6 +1015,7 @@ window.__ModuleLoader__.load({
               : store.state.noticePresets,
           }
           store.notify()
+          return true
         },
 
         async action(action, payload) {
@@ -954,7 +1041,11 @@ window.__ModuleLoader__.load({
               }
             }
             if (body !== null && body.ok === true) {
-              if (generation === store.generation) store.apply(body)
+              // The host stamps the revision of this very write, so an equal
+              // revision here is the post-mutation state, not a stale poll.
+              if (generation === store.generation) {
+                store.apply(body, { allowEqualRevision: true })
+              }
               return body
             }
             return {
@@ -1178,8 +1269,43 @@ window.__ModuleLoader__.load({
       const closeRef = React.useRef(onClose)
       closeRef.current = onClose
       React.useEffect(() => {
+        const focusables = () => {
+          const root = dialogRef.current
+          if (root === null || root === undefined) return []
+          // No layout-based visibility filter: the selectors already exclude
+          // disabled controls, and offsetParent is null both where layout is absent
+          // and for focusable elements inside a scroll container.
+          const nodes = root.querySelectorAll(
+            'input:not(:disabled), textarea:not(:disabled), select:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          )
+          return Array.prototype.slice.call(nodes).filter(
+            (node) => node.getAttribute('aria-hidden') !== 'true',
+          )
+        }
         const onKeyDown = (event) => {
-          if (event.key === 'Escape') closeRef.current()
+          if (event.key === 'Escape') {
+            closeRef.current()
+            return
+          }
+          // Escape alone left the rest of the page reachable by Tab, so focus could
+          // leave a modal that still claimed aria-modal. Cycle inside it instead.
+          if (event.key !== 'Tab') return
+          const nodes = focusables()
+          if (nodes.length === 0) return
+          const first = nodes[0]
+          const last = nodes[nodes.length - 1]
+          const active = document.activeElement
+          if (event.shiftKey) {
+            if (active === first || !dialogRef.current || !dialogRef.current.contains(active)) {
+              event.preventDefault()
+              if (typeof last.focus === 'function') last.focus()
+            }
+            return
+          }
+          if (active === last || !dialogRef.current || !dialogRef.current.contains(active)) {
+            event.preventDefault()
+            if (typeof first.focus === 'function') first.focus()
+          }
         }
         document.addEventListener('keydown', onKeyDown)
         const timer = window.setTimeout(() => {
@@ -1368,11 +1494,17 @@ window.__ModuleLoader__.load({
       const sorted = sortTasks(tasks)
       const hasTasks = tasks.length > 0
       const clearAll = async () => {
+        // `store.action` already discards its own response after a session
+        // switch, but the local clear below runs outside it and would blank the
+        // rows of whatever session this panel now shows.
+        const generation = store.generation
         const body = await store.action('clear_all', {})
         if (body === null || body.ok !== true) {
+          if (generation !== store.generation) return
           setClearError((body && body.message) || t('clearAllFailed'))
           return
         }
+        if (generation !== store.generation) return
         setClearError('')
         // The server already re-rendered the window; drop the local copy so a
         // failed poll cannot briefly resurrect the cleared rows.
@@ -1491,8 +1623,65 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = React.useState({ title: '', doneWhen: '', evidence: '' })
       const [saving, setSaving] = React.useState(false)      // A ref lock, not the `saving` state: React state commits asynchronously, so two
       // clicks in the same tick would both pass a state-only guard and send two writes.
-      const savingRef = React.useRef(false)
+      // A save in flight belongs to ONE session and ONE snapshot generation. A
+      // bare boolean never released after a session switch, so the new session's
+      // dock refused to save at all, and a late response from the previous
+      // session wrote its error into the new one.
+      const savingRef = React.useRef(null)
+      const saveIdle = () =>
+        savingRef.current === null ||
+        savingRef.current.sessionId !== store.sessionId ||
+        savingRef.current.generation !== store.generation
+      const beginSave = () => {
+        if (!saveIdle()) return false
+        savingRef.current = { sessionId: store.sessionId, generation: store.generation }
+        setSaving(true)
+        return savingRef.current
+      }
+      // Releases the lock and reports whether this result still belongs to the
+      // view the user is looking at. A false answer means the session or the
+      // generation moved on, so the caller must not touch any local state.
+      //
+      // The lock is released by IDENTITY, not by "clear whatever is there": if a
+      // save in session A is still in flight when the user switches to B, B's
+      // own save can take the lock, and A's late `finally` must not release it.
+      const endSave = (token) => {
+        if (savingRef.current === token) {
+          savingRef.current = null
+          setSaving(false)
+        }
+        return (
+          token !== null &&
+          token !== false &&
+          token.sessionId === store.sessionId &&
+          token.generation === store.generation
+        )
+      }
+      // `store.reload()` rejects on a dropped connection. Every caller uses the
+      // re-read to decide whether an ambiguous write landed, so an unhandled
+      // rejection left the row stuck in "checking…" instead of telling the user
+      // the state is unknown.
+      const reloadChecked = async () => {
+        try {
+          await store.reload()
+          return { ok: true, message: '' }
+        } catch (error) {
+          return {
+            ok: false,
+            message: error instanceof Error ? error.message : String(error),
+          }
+        }
+      }
       const addRequestId = React.useRef('')
+      // Idempotency key for the whole task-create form. It survives a lost
+      // response so the retry replays instead of duplicating, and rotates only
+      // after a confirmed success or when the form is reopened.
+      const taskCreateRequestId = React.useRef('')
+      const newTaskCreateRequestId = () =>
+        'task_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
+      const resetTaskCreateRequest = () => {
+        taskCreateRequestId.current = ''
+      }
       // What the current key was last sent with. A retry that changes any of these
       // is a different request, not a replay, and must carry a fresh key.
       const lastAddSent = React.useRef(null)
@@ -1506,10 +1695,32 @@ window.__ModuleLoader__.load({
       // Deleting a subtask is destructive, so it takes a second click on the same
       // row. The value is the subtask id awaiting confirmation, or null.
       const [pendingDelete, setPendingDelete] = React.useState(null)
+      // Which task the subtask-delete error belongs to, so a failure on one row
+      // is not shown under every expanded task.
       const [deleteError, setDeleteError] = React.useState('')
+      const [deleteErrorFor, setDeleteErrorFor] = React.useState('')
+      const failDelete = (taskId, message) => {
+        setDeleteErrorFor(typeof taskId === 'string' ? taskId : '')
+        setDeleteError(message)
+      }
+      const clearDeleteError = () => {
+        setDeleteErrorFor('')
+        setDeleteError('')
+      }
       // One row-level action menu at a time; replaces the four inline buttons so the
       // subtask title keeps the horizontal space.
       const [menuFor, setMenuFor] = React.useState(null)
+      // Escape closes an open row menu; otherwise the only way out was a mouse.
+      React.useEffect(() => {
+        if (menuFor === null) return undefined
+        const onKeyDown = (event) => {
+          if (event.key !== 'Escape') return
+          setMenuFor(null)
+          setPendingDelete(null)
+        }
+        document.addEventListener('keydown', onKeyDown)
+        return () => document.removeEventListener('keydown', onKeyDown)
+      }, [menuFor])
       // Task-level actions mirror the subtask cluster: one open cluster per row,
       // plus a task editor/form state that is separate from the subtask one so a
       // task insert never collides with a subtask insert.
@@ -1518,11 +1729,27 @@ window.__ModuleLoader__.load({
       const [taskDraft, setTaskDraft] = React.useState({ title: '', notes: '' })
       const [taskPendingDelete, setTaskPendingDelete] = React.useState(null)
       const [taskError, setTaskError] = React.useState('')
+      // Which task the current error belongs to. A single global error made a
+      // failed delete on a collapsed task invisible, then showed it under an
+      // unrelated task the user expanded next.
+      const [taskErrorFor, setTaskErrorFor] = React.useState('')
+      const failTask = (taskId, message) => {
+        setTaskErrorFor(typeof taskId === 'string' ? taskId : '')
+        setTaskError(message)
+      }
+      const clearTaskError = () => {
+        setTaskErrorFor('')
+        setTaskError('')
+      }
       const beginTaskInsert = (anchor, position) => {
         setTaskMenuFor(null)
         setTaskEditing({ anchorId: anchor ? anchor.id : '', position })
         setTaskDraft({ title: '', notes: '' })
         setTaskError('')
+        // A fresh create form gets a fresh idempotency key. If the response is
+        // lost, the retry reuses this key so the server returns the task it
+        // already made instead of creating a second copy.
+        resetTaskCreateRequest()
       }
       const beginTaskEdit = (task) => {
         setTaskMenuFor(null)
@@ -1533,18 +1760,20 @@ window.__ModuleLoader__.load({
       const cancelTaskEdit = () => {
         setTaskEditing(null)
         setTaskError('')
+        resetTaskCreateRequest()
       }
       const saveTask = async () => {
-        if (savingRef.current) return
+        if (!saveIdle()) return
         const title = taskDraft.title.trim()
         if (title === '') {
           setTaskError(t('newTaskTitleRequired'))
           return
         }
-        savingRef.current = true
-        setSaving(true)
+        const token = beginSave()
+        if (!token) return
         setTaskError('')
         let body = null
+        let mine = true
         try {
           if (taskEditing !== null && taskEditing.taskId) {
             body = await store.action('update_task', {
@@ -1561,18 +1790,30 @@ window.__ModuleLoader__.load({
                 : position === 'before'
                   ? { beforeTaskId: anchor }
                   : { afterTaskId: anchor }
-            body = await store.action('create', { title, notes: taskDraft.notes, ...placement })
+            if (taskCreateRequestId.current === '') {
+              taskCreateRequestId.current = newTaskCreateRequestId()
+            }
+            body = await store.action('create', {
+              title,
+              notes: taskDraft.notes,
+              requestId: taskCreateRequestId.current,
+              ...placement,
+            })
           }
         } finally {
-          savingRef.current = false
-          setSaving(false)
+          mine = endSave(token)
         }
+        if (!mine) return
         if (body === null || body.ok !== true) {
-          setTaskError((body && body.message) || t('taskSaveFailed'))
+          const editId = taskEditing !== null && taskEditing.taskId ? taskEditing.taskId : ''
+          failTask(editId, (body && body.message) || t('taskSaveFailed'))
           return
         }
         const created = taskEditing !== null && !taskEditing.taskId
         if (created) {
+          // Confirmed success: the key did its job, so the next create starts
+          // with a new one and cannot be mistaken for a replay of this one.
+          resetTaskCreateRequest()
           // A brand-new task has no plan yet, so land the user where the next
           // action is: expand it and open the subtask form right away. Reuse the
           // existing add flow instead of duplicating it here.
@@ -1663,19 +1904,49 @@ window.__ModuleLoader__.load({
           ),
         )
       const removeTask = async (task) => {
-        if (savingRef.current) return
-        savingRef.current = true
-        setSaving(true)
+        if (!saveIdle()) return
+        const token = beginSave()
+        if (!token) return
         setTaskError('')
         let body = null
+        let mine = true
         try {
           body = await store.action('delete', { taskId: task.id })
         } finally {
-          savingRef.current = false
-          setSaving(false)
+          mine = endSave(token)
         }
+        if (!mine) return
         if (body === null || body.ok !== true) {
-          setTaskError((body && body.message) || t('taskDeleteFailed'))
+          const ambiguous = body !== null && body.ambiguous === true
+          if (ambiguous) {
+            // A timeout may still have removed the task. Re-read before telling
+            // the user to retry a delete that already ran; a blind retry on a
+            // task that is gone reports a confusing "unknown task id".
+            failTask(task.id, t('deleteMaybeApplied'))
+            const reread = await reloadChecked()
+            if (reread.ok) {
+              const stillThere = (store.state.tasks || []).some((item) => item.id === task.id)
+              if (!stillThere) {
+                clearTaskError()
+                setTaskPendingDelete(null)
+                setTaskMenuFor(null)
+                return
+              }
+            }
+            failTask(
+              task.id,
+              ((body && body.message) || t('taskDeleteFailed')) + ' ' + t('retrySafe'),
+            )
+            setTaskPendingDelete(null)
+            setTaskMenuFor(null)
+            return
+          }
+          failTask(
+            task.id,
+            ((body && body.message) || t('taskDeleteFailed')) + ' ' + t('checkBeforeRetry'),
+          )
+        } else {
+          clearTaskError()
         }
         setTaskPendingDelete(null)
         setTaskMenuFor(null)
@@ -1727,29 +1998,35 @@ window.__ModuleLoader__.load({
       // A second click on the armed button removes the subtask. The host keeps the
       // plan consistent: removing the running item starts the next one.
       const removeSubtask = async (task, sub) => {
-        if (savingRef.current) return
-        savingRef.current = true
-        setSaving(true)
-        setDeleteError('')
+        if (!saveIdle()) return
+        const token = beginSave()
+        if (!token) return
+        clearDeleteError()
         let body = null
+        let mine = true
         try {
           body = await store.action('remove_subtask', { taskId: task.id, subtaskId: sub.id })
         } finally {
-          savingRef.current = false
-          setSaving(false)
+          mine = endSave(token)
         }
+        if (!mine) return
         if (body === null || body.ok !== true) {
           // A timeout can still have removed the row. Re-read before reporting a
           // failure, so the user is not told to retry a delete that already ran.
           if (body !== null && body.ambiguous === true) {
-            setDeleteError(t('deleteMaybeApplied'))
-            await store.refresh()
+            failDelete(task.id, t('deleteMaybeApplied'))
+            const reread = await reloadChecked()
+            if (!reread.ok) {
+              failDelete(task.id, t('recheckFailed') + ' ' + reread.message)
+              setPendingDelete(null)
+              return
+            }
             const stillThere = store.state.tasks
               .find((item) => item.id === task.id)?.subtasks
               ?.some((item) => item.id === sub.id)
             setPendingDelete(null)
             if (stillThere !== true) {
-              setDeleteError('')
+              clearDeleteError()
               setEditing((current) =>
                 current !== null && current.taskId === task.id && current.subtaskId === sub.id
                   ? null
@@ -1757,12 +2034,16 @@ window.__ModuleLoader__.load({
               )
               return
             }
-            setDeleteError(
+            failDelete(
+              task.id,
               ((body && body.message) || t('deleteFailed')) + ' ' + t('retrySafe'),
             )
             return
           }
-          setDeleteError(((body && body.message) || t('deleteFailed')) + ' ' + t('checkBeforeRetry'))
+          failDelete(
+            task.id,
+            ((body && body.message) || t('deleteFailed')) + ' ' + t('checkBeforeRetry'),
+          )
           setPendingDelete(null)
           return
         }
@@ -1774,7 +2055,7 @@ window.__ModuleLoader__.load({
         )
       }
       const saveEdit = async (task, sub) => {
-        if (savingRef.current) return
+        if (!saveIdle()) return
         const patch = {}
         if (draft.title.trim() !== (sub.title || '')) patch.title = draft.title.trim()
         if (draft.doneWhen.trim() !== (sub.doneWhen || '')) patch.doneWhen = draft.doneWhen.trim()
@@ -1787,9 +2068,10 @@ window.__ModuleLoader__.load({
           setEditError(t('titleRequired'))
           return
         }
-        savingRef.current = true
-        setSaving(true)
+        const token = beginSave()
+        if (!token) return
         let body = null
+        let mine = true
         try {
           body = await store.action('edit_subtask', {
             taskId: task.id,
@@ -1797,9 +2079,9 @@ window.__ModuleLoader__.load({
             ...patch,
           })
         } finally {
-          savingRef.current = false
-          setSaving(false)
+          mine = endSave(token)
         }
+        if (!mine) return
         if (body === null || body.ok !== true) {
           setEditError((body && body.message) || t('saveFailed'))
           return
@@ -1807,14 +2089,14 @@ window.__ModuleLoader__.load({
         cancelEdit()
       }
       const saveAdd = async (task) => {
-        if (savingRef.current) return
+        if (!saveIdle()) return
         const title = draft.title.trim()
         if (title === '') {
           setEditError(t('titleRequired'))
           return
         }
-        savingRef.current = true
-        setSaving(true)
+        const token = beginSave()
+        if (!token) return
         const placement =
           editing !== null && editing.subtaskId === 'new'
             ? editing.position === 'after' && editing.anchorId
@@ -1826,6 +2108,7 @@ window.__ModuleLoader__.load({
                   : {}
             : {}
         let body = null
+        let mine = true
         const doneWhen = draft.doneWhen.trim()
         // Key lifecycle for an ambiguous failure (the request may have reached the
         // host before the response was lost):
@@ -1853,9 +2136,9 @@ window.__ModuleLoader__.load({
             ...placement,
           })
         } finally {
-          savingRef.current = false
-          setSaving(false)
+          mine = endSave(token)
         }
+        if (!mine) return
         if (body === null || body.ok !== true) {
           // An ambiguous failure (timeout, reset, unreadable body) may still have
           // committed. Re-read the plan and report what actually happened instead
@@ -1863,7 +2146,11 @@ window.__ModuleLoader__.load({
           const ambiguous = body !== null && body.ambiguous === true
           if (ambiguous) {
             setEditError(t('addMaybeSaved'))
-            await store.refresh()
+            const reread = await reloadChecked()
+            if (!reread.ok) {
+              setEditError(t('recheckFailed') + ' ' + reread.message)
+              return
+            }
             const landed = store.state.tasks
               .find((item) => item.id === task.id)?.subtasks
               ?.find((item) => item.requestId === requestId)
@@ -1905,7 +2192,36 @@ window.__ModuleLoader__.load({
         return store.start()
       }, [store, sessionId])
 
+
       const autoExpandedTasks = React.useRef(new Set())
+
+      // Switching sessions must not carry an in-progress editor into the next
+      // conversation. The dock component stays mounted while `sessionId` changes,
+      // so every piece of local authoring state is reset here; otherwise a draft
+      // typed in session A was saved into session B, and a pending delete in A
+      // pointed at a task id B does not have.
+      React.useEffect(() => {
+        setEditing(null)
+        setDraft({ title: '', doneWhen: '', evidence: '' })
+        setEditError('')
+        setPendingDelete(null)
+        clearDeleteError()
+        addRequestId.current = ''
+        // The in-flight lock is dropped with the session: the previous session's
+        // save may never answer, and holding the lock would block every write in
+        // the session now on screen. Its late response is ignored by `endSave`.
+        savingRef.current = null
+        setSaving(false)
+        setMenuFor(null)
+        setTaskMenuFor(null)
+        setTaskEditing(null)
+        setTaskDraft({ title: '', notes: '' })
+        setTaskPendingDelete(null)
+        setTaskError('')
+        setExpandedTasks(new Set())
+        autoExpandedTasks.current = new Set()
+      }, [sessionId])
+
       React.useEffect(() => {
         const toExpand = []
         for (const task of tasks) {
@@ -2089,7 +2405,10 @@ window.__ModuleLoader__.load({
         setSized(true)
         setListHeight(value)
         storeListHeight(value)
-        storeListSized()
+        // The keyboard is a resize path too: without the explicit `true` the
+        // height was saved but the "locked size" flag was not, so a remount fell
+        // back to fitting the rows and silently discarded the chosen height.
+        storeListSized(true)
         applyListBox(value, true)
       }
 
@@ -2125,7 +2444,15 @@ window.__ModuleLoader__.load({
                 className: 'twp-inline-grip',
                 'aria-label': listHeightLabel,
                 title: listHeightLabel,
-                'aria-orientation': 'horizontal',
+                // A drag handle that only responds to the keyboard needs to say what
+                // it controls and where the value sits, or a keyboard user has no
+                // way to know the effect of ArrowUp.
+                role: 'slider',
+                'aria-orientation': 'vertical',
+                'aria-valuenow': Math.round(listHeight),
+                'aria-valuemin': LIST_MIN_PX,
+                'aria-valuemax': Math.round(listMaxPx()),
+                'aria-valuetext': listHeightLabel,
                 'data-twp-grip': '1',
                 onPointerDown: onHandlePointerDown,
                 onPointerMove: onHandlePointerMove,
@@ -2163,6 +2490,20 @@ window.__ModuleLoader__.load({
                 )
               : null,
             h('span', { className: 'twp-inline-chevron' }, h(Chevron, { collapsed })),
+          ),
+          // Polite, visual-only announcement of the same information the summary
+          // shows. It is not inside the header button so it never joins the button
+          // name, and it is not aria-hidden so screen readers do announce it.
+          h(
+            'span',
+            {
+              className: 'twp-sr-only',
+              role: 'status',
+              'aria-live': 'polite',
+              'aria-atomic': 'true',
+              'data-twp-live': '1',
+            },
+            countText + (summaryParts.length > 0 ? '；' + summaryParts.join('；') : ''),
           ),
           h(
             'div',
@@ -2523,7 +2864,6 @@ window.__ModuleLoader__.load({
                                 title: t('moreActions'),
                                 'aria-label': t('moreTaskActions'),
                                 'aria-expanded': false,
-                                'aria-haspopup': 'menu',
                                 disabled: saving,
                                 onClick: (event) => {
                                   if (event && typeof event.stopPropagation === 'function') {
@@ -2668,15 +3008,27 @@ window.__ModuleLoader__.load({
                             )
                           : null,
                       ),
+                      // A failed write belongs to this task, so it must stay visible
+                      // while the task is collapsed: rendering it inside the sub list
+                      // hid the error exactly when the delete came from the row menu.
+                      taskError !== '' && (taskErrorFor === '' || taskErrorFor === task.id)
+                        ? h(
+                            'div',
+                            { className: 'twp-inline-task-error twp-edit-error', 'data-twp-task-error': task.id },
+                            taskError,
+                          )
+                        : null,
                       expanded
                         ? h(
                             'div',
                             { className: 'twp-inline-subs' },
-                            deleteError !== ''
-                              ? h('div', { className: 'twp-edit-error' }, deleteError)
-                              : null,
-                            taskError !== ''
-                              ? h('div', { className: 'twp-edit-error' }, taskError)
+                            deleteError !== '' &&
+                            (deleteErrorFor === '' || deleteErrorFor === task.id)
+                              ? h(
+                                  'div',
+                                  { className: 'twp-edit-error', 'data-twp-delete-error': task.id },
+                                  deleteError,
+                                )
                               : null,
                             subtasks.map((sub, subIndex) => {
                               const subStatus = sub.status || (sub.done ? 'completed' : 'pending')
@@ -2847,7 +3199,6 @@ window.__ModuleLoader__.load({
                                         title: t('moreActions'),
                                         'aria-label': t('moreActions'),
                                         'aria-expanded': false,
-                                        'aria-haspopup': 'menu',
                                         disabled: saving,
                                         onClick: (event) => {
                                           if (event && typeof event.stopPropagation === 'function') {
@@ -2855,7 +3206,7 @@ window.__ModuleLoader__.load({
                                           }
                                           setMenuFor(sub.id)
                                           setPendingDelete(null)
-                                          setDeleteError('')
+                                          clearDeleteError()
                                         },
                                       },
                                       '⋯',
@@ -2864,7 +3215,26 @@ window.__ModuleLoader__.load({
                                 menuOpen
                                   ? h(
                                       'span',
-                                      { className: 'twp-inline-sub-actions' },
+                                      {
+                                        className: 'twp-inline-sub-actions',
+                                        role: 'group',
+                                        'aria-label': t('moreActions'),
+                                        ref: (node) => {
+                                          // Focus the actions the trigger just revealed,
+                                          // so a keyboard user does not have to Tab from
+                                          // the top of the page to reach them. Guarded by a
+                                          // dataset flag so a re-render cannot yank focus
+                                          // back while the user is moving through them.
+                                          if (node === null || node === undefined) return
+                                          if (node.dataset.twpFocused === '1') return
+                                          node.dataset.twpFocused = '1'
+                                          const first = node.querySelector('button:not(:disabled)')
+                                          if (first !== null && first !== undefined &&
+                                              typeof first.focus === 'function') {
+                                            first.focus()
+                                          }
+                                        },
+                                      },
                                       h(
                                         'button',
                                         {
@@ -2943,7 +3313,7 @@ window.__ModuleLoader__.load({
                                               void removeSubtask(task, sub)
                                               return
                                             }
-                                            setDeleteError('')
+                                            clearDeleteError()
                                             setPendingDelete(sub.id)
                                           },
                                         },
@@ -2965,7 +3335,7 @@ window.__ModuleLoader__.load({
                                             }
                                             setMenuFor(null)
                                             setPendingDelete(null)
-                                            setDeleteError('')
+                                            clearDeleteError()
                                           },
                                         },
                                         '⋯',
@@ -3100,7 +3470,11 @@ window.__ModuleLoader__.load({
         const allDone =
           subtasks.length === 0 ||
           subtasks.every((sub) => sub.status === 'completed' || sub.done === true)
-        setOptionId(allDone ? 'complete' : 'continue')
+        // The default must be an option the dialog actually allows: starting on a
+        // disabled radio left Submit sending a choice the user could never change,
+        // because a radio group has no "unselected" state.
+        const blocked = live !== undefined && live !== null && live.reviewRequired === true
+        setOptionId(allDone && !blocked ? 'complete' : 'continue')
         setCustomText('')
         setError(null)
         setBusy(false)
@@ -3137,6 +3511,15 @@ window.__ModuleLoader__.load({
         if (busy) return
         if (optionId === 'custom' && customText.trim() === '') {
           setError(t('customRequired'))
+          return
+        }
+        // Defence for a stale selection: the task can change under an open dialog
+        // (another writer finishes a subtask), which re-disables an option that was
+        // valid when it was chosen. Say so instead of submitting a refusal.
+        const chosen = options.find((option) => option.id === optionId)
+        if (chosen !== undefined && chosen.disabled) {
+          setError(t('optionUnavailable'))
+          setOptionId('continue')
           return
         }
         setBusy(true)
