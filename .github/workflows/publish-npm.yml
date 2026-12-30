@@ -2,9 +2,11 @@ name: publish-npm
 
 # Publish the unscoped `task-window-popup` package to the public npm registry.
 # The awesome-dsh-plugin market index only discovers packages on
-# registry.npmjs.org. Add an npm automation token as the repository secret
+# registry.npmjs.org. Add an npm granular token as the repository secret
 # NPM_TOKEN before running this workflow; without it the job succeeds but skips
-# publication.
+# publication. Publishing uses npm's explicit staged-publishing flow so CI does
+# not need a token with 2FA bypass; the maintainer approves the staged release
+# in the npmjs.com Staged Packages tab.
 
 on:
   push:
@@ -60,6 +62,10 @@ jobs:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
 
+      - name: Install npm with staged-publishing support
+        if: steps.token.outputs.present == 'true'
+        run: npm install -g npm@11.21.3
+
       - name: Verify manifest identity and pack contents
         if: steps.token.outputs.present == 'true'
         run: |
@@ -97,9 +103,9 @@ jobs:
             echo "will publish to npmjs: $version"
           fi
 
-      - name: Publish to npmjs
+      - name: Stage release on npmjs
         if: steps.token.outputs.present == 'true' && steps.exists.outputs.skip != 'true'
-        run: npm publish --access public --provenance
+        run: npm stage publish --access public --provenance
 
       - name: Verify npmjs publication
         if: steps.token.outputs.present == 'true' && steps.exists.outputs.skip != 'true'
@@ -119,6 +125,10 @@ jobs:
           # that was accepted for review; surface it as a notice instead.
           if npm view task-window-popup dist-tags --json 2>/dev/null | grep -q '0.0.0-stage'; then
             echo "::notice title=npmjs staged release::task-window-popup@${version} was accepted by npm but is awaiting maintainer 2FA approval in the npmjs.com Staged Packages tab. It is not live yet."
+            exit 0
+          fi
+          if npm stage list --json 2>/dev/null | grep -q 'task-window-popup'; then
+            echo "::notice title=npmjs staged release::task-window-popup@${version} is staged in npmjs.com and awaiting maintainer 2FA approval in the Staged Packages tab."
             exit 0
           fi
           echo "::error title=npmjs verification failed::task-window-popup@${version} is not visible after submission."
