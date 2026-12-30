@@ -1696,8 +1696,10 @@ function promoteQueuedTask(task, { ignoreOtherRunning = false } = {}) {
 //
 // Runs of OLD state can still hold two running steps, because older builds let
 // `set_status` and `create(status:"in_progress")` start a second task. Repair
-// such a session before promoting anything: keep the earliest holder (the user's
-// reading order) and demote the rest back to the queue.
+// such a session before promoting anything: keep the first holder in the user's
+// visible list order and demote the rest back to the queue. Do not sort by
+// createdAt here: a task inserted at the front of the list is created later but
+// must still run before older tasks below it.
 function enforceSingleHolder(sessionId) {
   const holders = state.tasks.filter(
     (task) =>
@@ -1707,11 +1709,6 @@ function enforceSingleHolder(sessionId) {
       taskHoldsStep(task),
   )
   if (holders.length <= 1) return false
-  holders.sort(
-    (a, b) =>
-      (a.createdAt || a.updatedAt || 0) - (b.createdAt || b.updatedAt || 0) ||
-      (a.updatedAt || 0) - (b.updatedAt || 0),
-  )
   let changed = false
   for (const extra of holders.slice(1)) {
     const active = activeSubtask(extra)
@@ -1745,23 +1742,17 @@ function enforceSingleHolder(sessionId) {
 function reviveStalledSession(sessionId) {
   if (typeof sessionId !== 'string' || sessionId === '') return false
   if (hasRunningStepInSession(sessionId, '')) return false
-  const candidate = state.tasks
-    .filter(
-      (task) =>
-        task.sessionId === sessionId &&
-        task.kind === 'manual' &&
-        task.parked !== true &&
-        (task.status === 'in_progress' || task.status === 'pending') &&
-        Array.isArray(task.subtasks) &&
-        activeSubtask(task) === undefined &&
-        (task.subtasks.length === 0 || task.subtasks.some((sub) => sub.status === 'pending')) &&
-        !isAwaitingConfirmation(task),
-    )
-    .sort(
-      (a, b) =>
-        (a.createdAt || a.updatedAt || 0) - (b.createdAt || b.updatedAt || 0) ||
-        (a.updatedAt || 0) - (b.updatedAt || 0),
-    )[0]
+  const candidate = state.tasks.find(
+    (task) =>
+      task.sessionId === sessionId &&
+      task.kind === 'manual' &&
+      task.parked !== true &&
+      (task.status === 'in_progress' || task.status === 'pending') &&
+      Array.isArray(task.subtasks) &&
+      activeSubtask(task) === undefined &&
+      (task.subtasks.length === 0 || task.subtasks.some((sub) => sub.status === 'pending')) &&
+      !isAwaitingConfirmation(task),
+  )
   if (candidate === undefined) return false
   const previous = candidate.status
   candidate.status = 'in_progress'
@@ -1798,11 +1789,6 @@ function promoteQueuedTasks() {
         (task) =>
           task.sessionId === sessionId &&
           promoteQueuedCandidate(task),
-      )
-      .sort(
-        (a, b) =>
-          (a.createdAt || a.updatedAt || 0) - (b.createdAt || b.updatedAt || 0) ||
-          (a.updatedAt || 0) - (b.updatedAt || 0),
       )
     const next = queued[0]
     if (next !== undefined && promoteQueuedTask(next, { ignoreOtherRunning: true })) {
@@ -1992,22 +1978,16 @@ function activeTaskForSession(sessionId) {
   )
   const pick = (candidates) => {
     if (candidates.length === 0) return undefined
-    const sorted = [...candidates]
-    // Work through the list in the order the user sees it. Picking the most
-    // recently updated task let a newer task jump ahead of an earlier one that
-    // was still waiting, so the earlier task was silently skipped.
-      .sort(
-        (a, b) =>
-          (a.createdAt || a.updatedAt || 0) - (b.createdAt || b.updatedAt || 0) ||
-          (a.updatedAt || 0) - (b.updatedAt || 0),
-      )
-    const earliest = sorted[0]
-    // A recently touched task is only a tiebreaker among tasks that start at the
-    // same point; it must never promote a later task past an earlier waiting one.
+    // Work through the list in the order the user sees it. `state.tasks` order
+    // is authoritative even when a task was inserted at the front later, so its
+    // createdAt is newer than the tasks it was inserted ahead of.
+    const earliest = candidates[0]
+    // A recently touched task is only a tiebreaker between tasks with the same
+    // createdAt; it must never move a task ahead of an earlier waiting row.
     const touchedId = lastTouchedTask.get(sessionId)
     if (touchedId !== undefined && earliest.id !== touchedId) {
-      const touched = sorted.find((task) => task.id === touchedId)
-      if (touched !== undefined && (touched.createdAt || 0) <= (earliest.createdAt || 0)) {
+      const touched = candidates.find((task) => task.id === touchedId)
+      if (touched !== undefined && (touched.createdAt || 0) === (earliest.createdAt || 0)) {
         return touched
       }
     }

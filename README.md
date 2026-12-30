@@ -48,7 +48,7 @@
 
 在面板中修改过的频率档位保存在任务数据的 `settings` 中，之后优先于 `noticeMode` / `noticeEvery` 的初始配置。
 
-自动续跑只作用于当前持有会话步骤的手工任务；同一会话按列表顺序一次只推进一个任务，前一个完成后先接续更早排队的任务。每轮最多自动续跑 8 次。到达上限后会停止续跑，并把原因写入任务的 `nextAction`（智能体可通过 `task_window list` 看到，当前面板不展示该字段）。关闭自动续跑不会影响任务面板、任务工具、确认弹窗或定时任务记录。
+自动续跑只作用于当前持有会话步骤的手工任务；同一会话严格按用户当前看到的列表顺序一次只推进一个任务，前一个完成后由排在列表最前面的排队任务接管（即使它是后来前插的）。每轮最多自动续跑 8 次。到达上限后会停止续跑，并把原因写入任务的 `nextAction`（智能体可通过 `task_window list` 看到，当前面板不展示该字段）。关闭自动续跑不会影响任务面板、任务工具、确认弹窗或定时任务记录。
 
 ## 数据与隐私
 
@@ -66,6 +66,7 @@
 
 ## 验证
 
+- 0.4.7 修复任务队列、自动接续与自状态选择以 `createdAt` 而非用户列表顺序排序的缺陷：前插到列表首位的新任务（创建时间更新）现在会在持有者完成后先于下方旧任务执行；`promoteQueuedTasks`、`reviveStalledSession`、`enforceSingleHolder`、`activeTaskForSession` 统一遵循 `state.tasks` 的当前列表顺序，仅用 `createdAt` 作为同一位置任务的并列 tiebreaker。新增 `tests/front-insert-order.test.mjs` 覆盖“第 9 任务先创建、第 1 任务后前插”的回归场景。
 - 0.4.6 修复 `activeTaskForSession` 的任务选择优先级：当当前会话仍有真实 holder（持有活动子任务、无子任务的手工 in_progress 任务或进行中的定时任务）时，旧的 `needs_review` / `reviewRequired` 任务不再抢占自状态提示或默认任务目标；只有没有任何 holder 时才回退展示待复核任务。新增 `tests/active-task-priority.test.mjs` 覆盖该优先级。
 - 0.4.5 为 npmjs 重新发布版本（0.4.4 发布后已撤回，npm 版本号不可复用），功能与 0.4.4 相同。
 - 0.4.4 将包名与英文显示名统一为 `task-window-popup`，中文名保持“任务弹窗”，并增加 npmjs 发布工作流。
