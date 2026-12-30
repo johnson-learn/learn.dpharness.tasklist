@@ -1,0 +1,109 @@
+name: publish-npm
+
+# Publish the unscoped `task-window-popup` package to the public npm registry.
+# The awesome-dsh-plugin market index only discovers packages on
+# registry.npmjs.org. Add an npm automation token as the repository secret
+# NPM_TOKEN before running this workflow; without it the job succeeds but skips
+# publication.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish (e.g. v1.3.4)'
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - name: Check npmjs publishing token
+        id: token
+        run: |
+          set -eu
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::NPM_TOKEN is not configured; skipping npmjs publication. Add an npm automation token as repository secret NPM_TOKEN."
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve the tag being published
+        id: ref
+        if: steps.token.outputs.present == 'true'
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.present == 'true'
+        with:
+          ref: ${{ steps.ref.outputs.tag }}
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        if: steps.token.outputs.present == 'true'
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Verify manifest identity and pack contents
+        if: steps.token.outputs.present == 'true'
+        run: |
+          set -eu
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (p.name !== "task-window-popup") {
+              console.error("::error::package name must be task-window-popup");
+              process.exit(1);
+            }
+            if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(p.version)) {
+              console.error("::error::version must be plain semver");
+              process.exit(1);
+            }
+            if ("private" in p) {
+              console.error("::error::package must not be private");
+              process.exit(1);
+            }
+            console.log("npmjs package:", p.name, "version:", p.version);
+          '
+          npm pack --dry-run 2>&1 | tail -30
+
+      - name: Skip when this version already exists on npmjs
+        id: exists
+        if: steps.token.outputs.present == 'true'
+        run: |
+          set -eu
+          version=$(node -p "require('./package.json').version")
+          if npm view "task-window-popup@${version}" version >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "already published on npmjs: $version"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "will publish to npmjs: $version"
+          fi
+
+      - name: Publish to npmjs
+        if: steps.token.outputs.present == 'true' && steps.exists.outputs.skip != 'true'
+        run: npm publish --access public --provenance
+
+      - name: Verify npmjs publication
+        if: steps.token.outputs.present == 'true' && steps.exists.outputs.skip != 'true'
+        run: |
+          set -eu
+          version=$(node -p "require('./package.json').version")
+          npm view "task-window-popup@${version}" name version repository.url dist.integrity

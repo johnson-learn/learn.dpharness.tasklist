@@ -1,4 +1,4 @@
-# 任务弹窗 / Task popup
+# task-window-popup / 任务弹窗
 
 输入框上方常驻的任务列表，既是用户的进度面板，也是智能体的外部自我状态。它把当前会话的任务、子任务、完成标准、证据与状态集中在一处，让执行进度可见、可改、可追踪。
 
@@ -66,6 +66,7 @@
 
 ## 验证
 
+- 0.4.4 将包名与英文显示名统一为 `task-window-popup`，中文名保持“任务弹窗”，并增加 npmjs 发布工作流。
 - 0.4.3 修复“只填标题、未拆子任务的手工任务排在其他任务后面时，前序任务完成后永远停在待开始”的自动续跑问题，并补充 `tests/zero-subtask-queue.test.mjs` 覆盖队列接续、直接开始、自检指引、暂停不恢复与列表顺序。
 - 原有 41 个回归测试套件全部通过（`TOTAL 41, PASSED 41, FAILED 0`），新增回归测试同样通过。详细复核记录见仓库中的 [DELIVERY_CHECK.md](https://github.com/johnson-learn/learn.dpharness.tasklist/blob/main/DELIVERY_CHECK.md)；该文件不随包内容发布。
 

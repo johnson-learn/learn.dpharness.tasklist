@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-task-window-popup',
+  id: 'task-window-popup',
   factory(require) {
     const React = require('react')
     const ReactDOM = require('react-dom')

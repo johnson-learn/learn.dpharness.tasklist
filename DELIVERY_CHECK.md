@@ -1,6 +1,6 @@
 # 任务弹窗插件交付验收报告 0.3.14
 
-- 插件：`dsh-task-window-popup`
+- 插件：`task-window-popup`
 - 版本：`0.3.14`
 - 目标环境：DSH `>=0.2.2-rc.5 <0.5.0`；实测 `0.4.0-rc.1` / Desktop profile
 - 结论：**0.3.13 复评报告（`_eval/twp-1301-review-report.md`，1 个 P2 新回归）已闭环，且该回归在冻结的 0.3.13 快照上会变红。** 全量回归 `run-all-suites.mjs`：**TOTAL 41, PASSED 41, FAILED 0**。
