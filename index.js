@@ -631,6 +631,13 @@ function normalizeTask(raw) {
           : null,
     nextAction: typeof raw.nextAction === 'string' ? raw.nextAction : '',
     planChange: typeof raw.planChange === 'string' ? raw.planChange : '',
+    // A genuine user message opens a provisional task card before the model has
+    // had a chance to call `create`. The flag survives restarts until the model
+    // or the user explicitly edits the task (which consumes the draft), so a
+    // delayed `create` can claim the SAME visible card instead of adding a
+    // duplicate. Old records default to an ordinary authored task.
+    autoDraft: raw.autoDraft === true,
+    autoDraftMessageId: typeof raw.autoDraftMessageId === 'string' ? raw.autoDraftMessageId : '',
     callsSinceCheck: Number.isFinite(Number(raw.callsSinceCheck)) && Number(raw.callsSinceCheck) >= 0
       ? Math.floor(Number(raw.callsSinceCheck))
       : 0,
@@ -1670,6 +1677,20 @@ function hasUnfinishedWork(task) {
 // from the window while anything else in the session is still outstanding: the
 // plan is a record of the whole request, not only of the current step.
 function retainAcrossTurns(task, alsoKeepCompleted = false) {
+  // An unclaimed auto-draft is provisional: once the turn closed without any
+  // work or an explicit task edit, it must disappear at the next turn start
+  // even if completed siblings keep the rest of the window alive. Unfinished
+  // drafts (for example a queued request behind another holder) still remain.
+  if (
+    task.autoDraft === true &&
+    Array.isArray(task.subtasks) &&
+    task.subtasks.length === 0 &&
+    !hasUnfinishedWork(task) &&
+    task.reviewRequired !== true &&
+    !isAwaitingConfirmation(task)
+  ) {
+    return false
+  }
   if (task.kind === 'scheduled') return true
   if (task.reviewRequired === true || task.status === 'needs_review') return true
   if (hasUnfinishedWork(task)) return true
@@ -2203,6 +2224,12 @@ function reconcileTurnEndLocked(sessionId, reasonKind) {
           task.status = 'needs_review'
           task.reviewRequired = true
           task.nextAction = 'No subtasks were planned; add 3–7 subtasks with doneWhen on the next run.'
+        } else if (task.autoDraft === true) {
+          // The model never claimed or planned the provisional card. Mark it
+          // cancelled rather than falsely completed; retainAcrossTurns drops it
+          // at the next turn start instead of leaving a dead task behind.
+          task.status = 'cancelled'
+          task.nextAction = ''
         } else {
           task.status = 'completed'
         }
@@ -2559,6 +2586,126 @@ function ensureScheduledTasksLocked(sessionId, text, ctx, sourceKind) {
   if (changed) saveState()
 }
 
+// Only real human-entered prompts open a task card. DSH emits many other
+// user-role messages on the same event stream (self-state, action cards,
+// schedules, goal/resume notices, etc.); treating those as new requests would
+// create phantom tasks or endless draft loops.
+const AUTO_DRAFT_SOURCE_KINDS = new Set(['user', 'retry', 'im'])
+const AUTO_DRAFT_FALLBACK_TITLE = '待拆解的用户请求'
+const AUTO_DRAFT_TITLE_MAX_CHARS = 72
+const AUTO_DRAFT_CLAIM_ACTIONS = new Set([
+  'update_task',
+  'add_subtask',
+  'edit_subtask',
+  'remove_subtask',
+  'toggle_subtask',
+  'set_subtask_status',
+  'check',
+  'request_confirmation',
+  'confirm',
+  'set_status',
+  'delete',
+])
+
+function autoDraftTitleFromText(text) {
+  const raw = String(text === null || text === undefined ? '' : text).replace(/\r\n?/g, '\n')
+  const firstLine = raw.split('\n').map((line) => line.trim()).find((line) => line !== '') || ''
+  const compact = firstLine
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (compact === '') return AUTO_DRAFT_FALLBACK_TITLE
+  const chars = Array.from(compact)
+  return chars.length > AUTO_DRAFT_TITLE_MAX_CHARS
+    ? chars.slice(0, AUTO_DRAFT_TITLE_MAX_CHARS - 1).join('') + '…'
+    : compact
+}
+
+function isUnclaimedAutoDraft(task, sessionId = '') {
+  return (
+    task !== null &&
+    task !== undefined &&
+    task.autoDraft === true &&
+    task.kind === 'manual' &&
+    task.scheduleId === '' &&
+    task.sessionId === (sessionId === '' ? task.sessionId : sessionId) &&
+    Array.isArray(task.subtasks) &&
+    task.subtasks.length === 0 &&
+    task.parked !== true &&
+    task.confirmation === null &&
+    task.requiresConfirmation !== true &&
+    task.reviewRequired !== true &&
+    (task.status === 'in_progress' || task.status === 'pending')
+  )
+}
+
+function ensureAutoDraftTask(sessionId, text, sourceKind, messageId = '') {
+  if (sessionId === '' || !AUTO_DRAFT_SOURCE_KINDS.has(sourceKind)) return null
+  // Schedule framing is handled by ensureScheduledTasks. It must never also
+  // leave a second, manual-looking draft beside the persistent scheduled task.
+  if (parseScheduledReminders(text, sourceKind).length > 0) return null
+  const plainText = String(text === null || text === undefined ? '' : text).trim()
+  if (plainText === '' && sourceKind === 'retry') return null
+  return withStateTransaction(() => {
+    const now = nowMs()
+    const existing = state.tasks.find(
+      (task) => task.sessionId === sessionId && isUnclaimedAutoDraft(task, sessionId),
+    )
+    if (existing !== undefined) {
+      // At most one unclaimed placeholder exists per session. A retry or a
+      // follow-up arriving before the first explicit task call belongs to the
+      // same pending request card; keep its identity and any real title already
+      // shown, filling a generic title once actual text arrives.
+      if (existing.title === AUTO_DRAFT_FALLBACK_TITLE && plainText !== '') {
+        existing.title = autoDraftTitleFromText(plainText)
+      }
+      if (messageId !== '' && existing.autoDraftMessageId !== messageId) {
+        existing.autoDraftMessageId = messageId
+      }
+      existing.updatedAt = now
+      touchTask(sessionId, existing)
+      saveState()
+      return existing
+    }
+    // Respect the single-holder invariant: if another task still owns the
+    // current step, the new request's card waits in the queue as pending and is
+    // promoted by the normal queue reconciliation when the holder finishes.
+    const queued = hasRunningStepInSession(sessionId, '')
+    const created = {
+      id: newId('task'),
+      sessionId,
+      kind: 'manual',
+      scheduleId: '',
+      occurrenceAt: '',
+      runCount: 1,
+      history: [],
+      reviewRequired: false,
+      title: autoDraftTitleFromText(plainText),
+      notes: '',
+      priority: 'medium',
+      status: queued ? 'pending' : 'in_progress',
+      parked: false,
+      requiresConfirmation: false,
+      confirmation: null,
+      planRevision: 1,
+      lastSelfCheckAt: null,
+      nextAction: '',
+      planChange: '',
+      callsSinceCheck: 0,
+      autoDraft: true,
+      autoDraftMessageId: messageId,
+      requestKeys: {},
+      subtasks: [],
+      createdAt: now,
+      updatedAt: now,
+    }
+    state.tasks.push(created)
+    touchTask(sessionId, created)
+    saveState()
+    return created
+  })
+}
+
 function snapshot(sessionId = '', options = {}) {
   return withStateTransaction(() => snapshotLocked(sessionId, options))
 }
@@ -2661,6 +2808,13 @@ function applyActionLocked(action, raw) {
     if (taskScoped.has(action)) task = activeTaskForSession(sessionId)
   }
   if (task !== undefined) {
+    // Any explicit task-scoped mutation authors real content: it consumes the
+    // provisional auto-draft marker so a later `create` cannot mistake this
+    // already-authored task for an empty placeholder and overwrite it.
+    if (AUTO_DRAFT_CLAIM_ACTIONS.has(action) && task.autoDraft === true) {
+      task.autoDraft = false
+      task.autoDraftMessageId = ''
+    }
     touchTask(sessionId, task)
     resetSelfCheckCount(task)
   }
@@ -2828,6 +2982,24 @@ function applyActionLocked(action, raw) {
           }
         }
         const createdAt = nowMs()
+        // A genuine user message already opened a visible draft card. Claim
+        // that card instead of appending a duplicate: an explicit taskId from
+        // the model wins; otherwise prefer the draft holding the current step,
+        // then the newest queued draft. Tasks of other sessions are never
+        // candidates, and an unknown/non-draft taskId falls back to normal
+        // create behaviour for backwards compatibility.
+        const requestedDraftId = typeof payload.taskId === 'string' ? payload.taskId.trim() : ''
+        const draftCandidates = state.tasks.filter(
+          (candidate) => candidate.sessionId === sessionId && isUnclaimedAutoDraft(candidate, sessionId),
+        )
+        const adoptedDraft =
+          requestedDraftId !== ''
+            ? draftCandidates.find((candidate) => candidate.id === requestedDraftId) || null
+            : draftCandidates.find((candidate) => candidate.status === 'in_progress') ||
+              draftCandidates[draftCandidates.length - 1] ||
+              null
+        const adoptedIndex = adoptedDraft === null ? -1 : state.tasks.indexOf(adoptedDraft)
+        const adoptedId = adoptedDraft === null ? '' : adoptedDraft.id
         // The SAME canonical payload the replay check signs, so a retry of a
         // valid request can never look like a different one.
         const canonical = canonicalCreatePayload(payload, title)
@@ -2842,7 +3014,7 @@ function applyActionLocked(action, raw) {
           updatedAt: createdAt,
         }))
         const next = {
-          id: newId('task'),
+          id: adoptedDraft === null ? newId('task') : adoptedDraft.id,
           sessionId: sessionId === '' ? null : sessionId,
           kind: 'manual',
           scheduleId: '',
@@ -2870,7 +3042,7 @@ function applyActionLocked(action, raw) {
           // as soon as the queue reaches you" instead of being rejected.
           status: (() => {
             const requested = canonical.requestedStatus
-            const queued = sessionId !== '' && hasRunningStepInSession(sessionId, '')
+            const queued = sessionId !== '' && hasRunningStepInSession(sessionId, adoptedId)
             if (requested === 'in_progress' && queued) return 'pending'
             if (requested !== '') return requested
             return queued ? 'pending' : 'in_progress'
@@ -2881,9 +3053,11 @@ function applyActionLocked(action, raw) {
           lastSelfCheckAt: null,
           nextAction: '',
           planChange: '',
+          autoDraft: false,
+          autoDraftMessageId: '',
           callsSinceCheck: 0,
           subtasks,
-          createdAt,
+          createdAt: adoptedDraft === null ? createdAt : adoptedDraft.createdAt,
           updatedAt: createdAt,
         }
         // A caller may hand in a whole plan at once, including several rows it
@@ -2901,7 +3075,11 @@ function applyActionLocked(action, raw) {
               : ''
         const anchorAt =
           anchorId === '' ? -1 : state.tasks.findIndex((task) => task.id === anchorId)
-        if (anchorAt === -1) {
+        if (adoptedIndex !== -1) {
+          // Keep the card where the user already saw it; anchors describe a
+          // brand-new task and must not leave the adopted draft behind.
+          state.tasks.splice(adoptedIndex, 1, next)
+        } else if (anchorAt === -1) {
           state.tasks.push(next)
         } else if (typeof payload.beforeTaskId === 'string' && payload.beforeTaskId === anchorId) {
           state.tasks.splice(anchorAt, 0, next)
@@ -3975,7 +4153,7 @@ const NOTICE_POLICY_SENTENCE =
 
 const TOOL_DESCRIPTION = [
   'Read and edit the task list shown above the composer. Manual tasks are per-turn, but pending confirmation/review tasks persist until consumed; scheduled tasks persist until their next occurrence.',
-  'Use action "list" first. Create tasks with "create"; each subtask should include a concrete doneWhen acceptance criterion. When subtasks exist, create starts the first one in_progress automatically.',
+  'Use action "list" first. A genuine user message auto-opens a provisional card (`autoDraft: true`, zero subtasks): claim that same card with "create" and its taskId instead of adding a duplicate. Create other tasks with "create"; each subtask should include a concrete doneWhen acceptance criterion. When subtasks exist, create starts the first one in_progress automatically.',
   NOTICE_POLICY_SENTENCE + ' Read it: it names the current subtask, doneWhen, evidence, last self-check, and whether the self-check is overdue.',
   'Work on one subtask at a time. When its doneWhen is met, call "check" with status "completed" and concrete evidence before starting the next subtask. "set_subtask_status" and "toggle_subtask" also require evidence for completion.',
   'Use "check" with status "in_progress" to record a checkpoint while still working; nextAction and planChange are recorded, and planChange increments planRevision.',
@@ -3990,7 +4168,7 @@ const TOOL_DESCRIPTION = [
 const TASK_PROMPT = [
   '## Task popup protocol',
   'The task list is your external self-state, not a final report. The user watches it while you work. Manual tasks are per-turn, but a pending confirmation or review task is retained until consumed; scheduled tasks persist for review until their next occurrence.',
-  'For every user request, start with `task_window` action "list"; create this turn\'s task with 3–7 concrete subtasks. Give every subtask a real `doneWhen` acceptance criterion. When subtasks exist, `create` starts the first one in_progress automatically.',
+  'For every user request, start with `task_window` action "list". A genuine user message automatically opens a provisional task card with `autoDraft: true` and zero subtasks. Claim that SAME card with `create` (pass its `taskId` when available) using 3–7 concrete subtasks and a real `doneWhen` for each; `create` replaces the draft in place and preserves its id, so never create a second task for the same request. Adding subtasks directly to the draft with `add_subtask` also claims it. When no auto-draft exists (it was already claimed, or this is a scheduled/automation run), use `create` or the scheduled task as above; `create` starts the first subtask in_progress automatically.',
   'Work on one subtask at a time. ' + NOTICE_POLICY_SENTENCE + ' When a notice arrives it shows the current subtask, its doneWhen, accumulated evidence, the last self-check, and whether the self-check is overdue; use it to know where you are.',
   'When the doneWhen is met, call `task_window` action "check" with `status: "completed"` and concrete `evidence` before starting the next subtask. Completion without evidence is refused. If the subtask is still in progress and the state is stale, call "check" with `status: "in_progress"`, a short evidence note, and the next action; this resets the self-check counter.',
   'When the plan changes, add, edit, or remove subtasks immediately; `edit_subtask` changes a title, doneWhen, or evidence without losing progress, and `planChange` on `check` records the revision. Never batch completions at the end of the turn. At normal turn end an unchecked active subtask is auto-finalized but the task becomes `needs_review`, not completed. On error, abort, or interruption nothing is cancelled: the plan and its current step are kept for the next turn. Only an explicit cancel ends a task.',
@@ -4052,7 +4230,8 @@ function renderToolValue(_args, value) {
       const number = chineseOrdinal(taskIndex + 1)
       lines.push(
         `- [${mark}] ${number === '' ? '' : number + '、'}${task.title}${progress} id=${task.id}` +
-          (task.reviewRequired === true ? ' reviewRequired' : ''),
+          (task.reviewRequired === true ? ' reviewRequired' : '') +
+          (task.autoDraft === true ? ' autoDraft' : ''),
       )
       subtasks.slice(0, 20).forEach((sub, subIndex) => {
         const subStatus = sub.status || (sub.done === true ? 'completed' : 'pending')
@@ -4107,6 +4286,17 @@ export function apply(ctx, config = {}) {
             ensureScheduledTasks(sessionId, text, ctx, sourceKind)
           } catch (error) {
             console.error('[task-window-popup] scheduled task reconciliation failed:', error)
+          }
+          try {
+            const messageId =
+              message && typeof message.id === 'string'
+                ? message.id
+                : data && typeof data.id === 'string'
+                  ? data.id
+                  : ''
+            ensureAutoDraftTask(sessionId, text, sourceKind, messageId)
+          } catch (error) {
+            console.error('[task-window-popup] automatic task draft failed:', error)
           }
           return
         }
