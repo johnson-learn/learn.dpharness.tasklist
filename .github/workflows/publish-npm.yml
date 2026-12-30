@@ -106,4 +106,20 @@ jobs:
         run: |
           set -eu
           version=$(node -p "require('./package.json').version")
-          npm view "task-window-popup@${version}" name version repository.url dist.integrity
+          for attempt in 1 2 3 4 5 6; do
+            if info=$(npm view "task-window-popup@${version}" name version repository.url dist.integrity 2>/dev/null); then
+              printf '%s\n' "$info"
+              exit 0
+            fi
+            sleep 5
+          done
+          # npm staged publishing keeps the real version private until a
+          # maintainer approves it with 2FA, while the registry exposes a
+          # 0.0.0-stage placeholder. Do not report a red build for a release
+          # that was accepted for review; surface it as a notice instead.
+          if npm view task-window-popup dist-tags --json 2>/dev/null | grep -q '0.0.0-stage'; then
+            echo "::notice title=npmjs staged release::task-window-popup@${version} was accepted by npm but is awaiting maintainer 2FA approval in the npmjs.com Staged Packages tab. It is not live yet."
+            exit 0
+          fi
+          echo "::error title=npmjs verification failed::task-window-popup@${version} is not visible after submission."
+          exit 1
