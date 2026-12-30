@@ -1,0 +1,140 @@
+name: publish-package
+
+# Publish this plugin to the GitHub npm registry.
+#
+# The repository manifest is deliberately NOT edited: it stays "private": true
+# with an unscoped name, because that is the exact byte content the review
+# reports fingerprint and the shape the plugin loader expects on disk. The
+# scoped name, private:false and publishConfig are injected into a staging copy
+# here, and a follow-up step asserts the staged diff is exactly those keys.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish (e.g. v1.2.5)'
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve the tag being published
+        id: ref
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.tag }}
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: 'https://npm.pkg.github.com'
+          scope: '@johnson-learn'
+
+      - name: Assert the version is plain semver
+        run: |
+          set -eu
+          version=$(node -p "require('./package.json').version")
+          echo "package version: $version"
+          echo "tag:             ${{ steps.ref.outputs.tag }}"
+          case "$version" in
+            ''|*[!0-9.]*) echo "::error::version '$version' is not a plain semver"; exit 1 ;;
+          esac
+
+      - name: Stage a publishable copy
+        run: |
+          set -eu
+          mkdir -p /tmp/stage
+          cp -a . /tmp/stage/pkg
+          rm -rf /tmp/stage/pkg/.git /tmp/stage/pkg/.github
+          cd /tmp/stage/pkg
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            p.name = "@johnson-learn/dsh-task-window-popup";
+            delete p.private;
+            p.publishConfig = { registry: "https://npm.pkg.github.com", access: "public" };
+            fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");
+            console.log("staged name:", p.name, "version:", p.version);
+          '
+
+      - name: Assert the staged diff is only name/private/publishConfig
+        env:
+          SRC: ${{ github.workspace }}/package.json
+        run: |
+          set -eu
+          cd /tmp/stage/pkg
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const a = JSON.parse(fs.readFileSync(process.env.SRC, "utf8"));
+            const b = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const allowed = new Set(["name", "private", "publishConfig"]);
+            const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+            const unexpected = [...keys].filter(
+              (k) => !allowed.has(k) && JSON.stringify(a[k]) !== JSON.stringify(b[k]),
+            );
+            if (unexpected.length > 0) {
+              console.error("::error::unexpected manifest keys changed: " + unexpected.join(", "));
+              process.exit(1);
+            }
+            if (b.name !== "@johnson-learn/dsh-task-window-popup") {
+              console.error("::error::staged name is wrong"); process.exit(1);
+            }
+            if ("private" in b) {
+              console.error("::error::private is still set"); process.exit(1);
+            }
+            console.log("manifest diff is exactly name/private/publishConfig");
+          '
+
+      - name: Show the tarball contents
+        run: |
+          cd /tmp/stage/pkg
+          npm pack --dry-run 2>&1 | tail -20
+
+      - name: Skip when this version already exists
+        id: exists
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          version=$(node -p "require('/tmp/stage/pkg/package.json').version")
+          if npm view "@johnson-learn/dsh-task-window-popup@${version}" version \
+               --registry https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "already published: $version"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "will publish: $version"
+          fi
+
+      - name: Publish
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd /tmp/stage/pkg
+          npm publish --registry https://npm.pkg.github.com
+
+      - name: Verify the published version resolves
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          version=$(node -p "require('/tmp/stage/pkg/package.json').version")
+          npm view "@johnson-learn/dsh-task-window-popup@${version}" version \
+            --registry https://npm.pkg.github.com
