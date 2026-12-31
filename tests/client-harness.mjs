@@ -126,6 +126,15 @@ export async function createHarness(fetchImpl) {
       await new Promise((r) => setTimeout(r, 50))
     })
   }
+  // The confirmation dialog is mounted in its own overlay slot in production.
+  // Expose it separately so UI regressions exercise the real modal component
+  // without depending on the host's shell layout.
+  const renderOverlay = async () => {
+    await act(async () => {
+      overlayRoot.render(React.createElement(Overlay.component, {}))
+      await new Promise((r) => setTimeout(r, 50))
+    })
+  }
   const click = async (el, ms = 35) => {
     if (!el) throw new Error('click target missing')
     await act(async () => {
@@ -145,6 +154,7 @@ export async function createHarness(fetchImpl) {
     act,
     settle,
     renderDock,
+    renderOverlay,
     click,
     unmount,
   }
