@@ -20,16 +20,15 @@
 
 ## 安装与兼容性
 
-- **兼容范围**：`engines.dsh: "^0.4.0-rc.2"`，当前在 **DeepSeek Harness 0.4.0-rc.2** 上验证；需要 Node.js 20 或更高版本。
+- **运行要求**：需要 Node.js 20 或更高版本；插件不限制 DeepSeek Harness 版本，已在 **DeepSeek Harness 0.4.0-rc.2** 与 **0.3.0-rc.4** 上实际加载验证。
 - **在 DSH 中安装**：DSH → 插件 → 添加插件，选择本插件目录；仓库被 DSH 插件市场收录后，也可直接从市场卡片安装。插件当前包名为 `dsh-task-window-popup`（原 `task-window-popup` 已更名为该包名）。
-- **从 npmjs 安装或升级（普通用户）**：
+- **命令行安装或升级**：
 
   ```bash
-  npm install dsh-task-window-popup@0.5.4
+  dsh plugin --profile web add dsh-task-window-popup@latest
   ```
 
-  这是公开发布在 npmjs、无需登录的包名，也是插件市场使用的来源。
-- **不要把 GitHub Packages 的 scoped 命令当成普通安装命令**：GitHub Packages 页面自动显示的 `npm install @johnson-learn/dsh-task-window-popup@0.5.4` 只读取 GitHub Packages（`https://npm.pkg.github.com`），使用前必须配置 `@johnson-learn:registry` 并提供带 `read:packages` 权限的 GitHub token；在默认 npmjs 源执行会得到 404。DSH 仍按非 scoped 的 `dsh-task-window-popup` 加载插件，普通安装请使用上一条命令。
+  `@latest` 会自动选择 npmjs 上最新的稳定版本；如需固定版本，可把 `@latest` 换成具体版本号。
 - **无需构建或依赖**：插件没有 npm 依赖和构建步骤，Host 端只使用 Node.js 内置模块。安装目录作为链接使用，安装后请保持目录位置稳定；安装或更新客户端代码后刷新一次 Web 页面。
 
 ## 使用
@@ -62,7 +61,7 @@
 ## 数据与隐私
 
 - **保存位置**：默认保存在当前 DSH profile 的 `plugin-data/task-window-popup/tasks.json`；解析时也兼容 `dataDir`、`DSH_TASK_WINDOW_DATA_DIR`、`DSH_PROFILE_DIR`、真实 profile 路径、`DSH_HOME` 与旧路径 `~/.dsh/task-window-popup`。保存的字段包括任务标题、备注、状态、优先级、子任务标题、完成标准、证据、确认信息、定时轮次历史、幂等账本与通知频率设置。
-- **改名兼容**：npm 与 GitHub Packages 的包名改为 `dsh-task-window-popup` / `@johnson-learn/dsh-task-window-popup`；为保留已有任务数据，任务数据目录、内部 API 路径、插件行 id 与浏览器本地存储键仍沿用 `task-window-popup`，不是数据丢失或迁移。
+- **改名兼容**：npm 包名改为 `dsh-task-window-popup`；为保留已有任务数据，任务数据目录、内部 API 路径、插件行 id 与浏览器本地存储键仍沿用 `task-window-popup`，不是数据丢失或迁移。
 - **读取与发送**：插件在 DSH 进程内读写上述本地文件，客户端通过同源本地接口每秒轮询状态并在无变化时使用 revision 短路。插件本身不发起外部网络请求，也不带遥测。任务标题、备注、完成标准、证据和状态会通过 `task_window` 工具结果、自状态提示与自动续跑提醒进入当前会话上下文，因此会随对话发送给你配置的模型服务商。
 - **额外模型调用与费用**：自动续跑会使用当前会话配置的模型和工具继续执行，每轮最多增加 8 步，可能产生额外 token 消耗和费用。把 `autoContinue` 设为 `false` 可关闭。
 - **停用插件**：停用或移除插件后，任务面板、`task_window` 工具、提示词注入、本地接口与自动续跑都会停止；已有任务文件仍保留在本机，不会因停用而删除。
@@ -76,6 +75,7 @@
 
 ## 验证
 
+- 0.5.5 移除 `package.json` 中的 `engines.dsh` 版本限制，仅保留 Node.js `>=20`；README 安装命令改为 `dsh plugin --profile web add dsh-task-window-popup@latest`，并精简了安装说明。已在隔离的 DSH 0.3.0-rc.4 环境验证 Host 接口、真实任务弹窗渲染和新增任务表单交互，并在 DSH 0.4.0-rc.2 桌面端回归；Windows 与 WSL 全部 14 个测试文件通过。
 - 0.5.4 修复 0.5.3 更名后的客户端加载回归：`client.js` 的 `window.__ModuleLoader__.load` 注册 id 与导出的插件名现在同包名 `dsh-task-window-popup` 一致，不再被 DSH 的客户端模块加载器拒绝；内部语言命名空间、API 路径、任务数据目录、插件行 id 与浏览器本地存储键仍沿用旧名以保持数据和配置兼容。客户端测试 harness 会强制校验 bundle 注册 id / 插件名与 `package.json` 包名一致并新增独立回归测试；Windows 与 WSL 全部 14 个测试文件通过，真实 DSH 界面已恢复并保留原任务。
 - 0.5.3 将 npm 包名与英文显示名改为 `dsh-task-window-popup`，GitHub Packages 包名同步改为 `@johnson-learn/dsh-task-window-popup`，插件声明的加载名同步更新，版本号升到 0.5.3 以生成独立的 GitHub Release。内部 API 路径、插件行 id、浏览器本地存储键和任务数据目录保持原值，已有 profile 里的 `plugin-data/task-window-popup/tasks.json` 可直接沿用。无功能代码改动；Windows 与 WSL 仓库全部 13 个测试文件通过，元数据、文档、预览图和工作流包名校验通过。
 - 0.5.2 修复普通消息草稿不断堆在任务列表末尾的问题：草稿卡改用独立的「待整理 / 整理中」状态，工具列表显式提示智能体先按消息内容分流（更新已有任务并删除占位、原地接管为新任务、或纯问答直接删除），不再一律诱导 `create`；排在持有者后面的 `pending` 草稿在正常轮末也会取消并在下一轮清理。同时修复：新任务表单与新增子任务表单互斥；“新建任务”不再覆盖旧任务；数据目录不可用时只读降级而不激活报错；任务列表为空时仍显示“＋ 在最后面新增任务”。新增草稿分流、状态标签、表单入口隔离、多任务保留、空列表创建和不可用数据目录回归测试；Windows 与 WSL 仓库全部 13 个测试文件通过，并在真实 DSH 桌面界面验证创建任务、新增/后插/编辑/二次确认删除任务与子任务、空列表创建入口。
