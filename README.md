@@ -1,5 +1,7 @@
 # dsh-task-window-popup / 任务弹窗
 
+插件市场显示名与 npm 包名：`dsh-task-window-popup`。市场关键词：任务列表、工作流程、任务窗口、任务编辑。
+
 输入框上方常驻的任务列表，既是用户的进度面板，也是智能体的外部自我状态。每个会话只有**一份任务列表文档**，其中可以包含**多个任务**，每个任务下可以包含**多个子任务**；它把当前会话的任务、子任务、完成标准、证据与状态集中在一处，让执行进度可见、可改、可追踪。
 
 ![任务弹窗界面一：输入框上方的任务、已完成/进行中/待开始子任务状态与进度](docs/preview.png)
@@ -90,6 +92,7 @@ npm run test:matrix      # 只重跑状态机矩阵并检查固定场景数
 
 ## 验证
 
+- 0.5.13 插件市场展示名统一为 `dsh-task-window-popup`（市场条目的 `name` 使用裸显示名，仓库 URL、release 资产路径、运行时内部命名空间和数据目录保持兼容不变）；市场中英文描述及插件 locale 同步加入检索关键词“任务列表、工作流程、任务窗口、任务编辑”，npm 元数据补充 `task-window`、`workflow`、`task-editing` 关键词与英文检索描述。本版本不改变任务状态机或 UI 行为；Windows 与 WSL 全量回归（含 537 场景状态机矩阵）及包校验通过。
 - 0.5.12 修复探针矩阵发现的“待复核任务卡住后续队列，甚至被更晚的普通待开始任务越过”：`needs_review` 表示仍需继续处理/复核的欠账，不是暂停或完成，但旧 `promoteQueuedTask` / `promoteQueuedCandidate` 只接受 `status === "pending"`，导致正在执行的前序任务被删除，或当前持有者完成后，带有待开始子任务的较早 `needs_review` 手工任务不会恢复；若它后面还有普通 `pending` 任务，后者反而先被提升。现在前序阻塞解除后，仍有待办的非 parked、非 scheduled 手工 `needs_review` 任务会排在 `state.tasks` 中的更晚任务之前恢复为 `in_progress` 并选定下一待办子任务；`scheduled.needs_review`、已 parked/取消/完成的任务仍不会被读操作或队列自动激活。新增 `tests/needs-review-queue.test.mjs` 覆盖删除唯一持有者后恢复、持有者完成后较早复核任务不被更晚 pending 越过、定时复核不被误唤醒；Windows 与 WSL 全部测试及 537 组探针矩阵通过。537 组矩阵已整理为仓库内 `tests/state-machine-matrix.test.mjs` 并与其余测试统一由 `npm test` 执行，Windows/WSL 23/23、CI 配置与包校验通过；仅提交到源码仓库，不发布 npm 包或 GitHub Release。
 - 0.5.11 修复“界面新增任务挤掉消息草稿、任务不按列表顺序执行”：真实会话中两条普通消息形成草稿后，用户通过面板新建“被子的历史”“茶杯的用途”。旧代码在 `create` 缺少 `taskId` 时会把当时唯一的未分类草稿隐式当作接管目标，于是复用草稿 id/createdAt/requestText 并原位改名：LLM 问题变成“被子的历史”，钢笔问题变成“茶杯的用途”，草稿和原消息待办从列表消失；模型尝试对旧 id 调 `triage_draft` 被安全拒绝后又在任务流程之外合并作答，造成顺序错乱。现在 `create` 仅在显式 `taskId` 命中本会话未分类草稿时原地认领；省略或传入未知 `taskId` 一律独立新建任务，不复用草稿 id、原文或创建时间；存在未分类草稿时返回提示要求分别整理。保留旧键幂等、单持有者与 FIFO 队列语义。新增 `tests/manual-create-isolation.test.mjs`，用“消息1→界面新建任务A→消息2→界面新建任务B→分别 triage→逐项交付”的真实顺序验证草稿原文和 id 不变、任务顺序及排队待答交接正确；更新 `tests/auto-draft-and-claim.test.mjs` 旧“多草稿无 taskId 拒绝”断言为新契约。Windows 全量 21 组测试通过；仅本地代码/文档，未提交、未发布、未改写历史任务数据。
 - 0.5.10 修复“排队等待回答的草稿还没轮到，就被别条回复标成已完成”：真实会话中，正式任务 A 完成工具自检后，旧实现会在结果返回时立刻把队首的「钢笔的优势」提升为待答复；随后 A 的工具伴随正文、最终收尾正文或下一轮自动续跑里的任意可见文本，都被 `finalizeDeliveredReplies` 当成“已交付”的草稿答案而自动归档。于是未真正回答的「钢笔的优势」「茶杯的历史」可能先后被标完成。现在持久化 `replyDeliveryArmed` 作为“本轮已通过专用交接步骤拿到待答复权”的凭据：`triage_draft(answered)` 只给前面确实没有未完成工作的直接答复置位；排在队里的草稿保持 `replyQueued: true, replyDeliveryArmed: false`，任务完成/子任务 check 只按顺序提升正式任务，不再直接激活排队草稿。只有 `agent/turn-stopping` 的独占 AUTO-CONTINUE 交接才把队首排队草稿转为待答复并置位；若 steer 失败则回滚状态且不置位。`finalizeDeliveredReplies` 只接受 `replyDeliveryArmed === true` 的待答复草稿，所以别的任务最后的说明、工具伴随正文都不能冒领它的完成态。提示词、工具描述和 README 同步说明；新增 `tests/delayed-reply-delivery.test.mjs` 复现真实四步队列，并更新 `tests/queued-reply-order.test.mjs`、`tests/intake-reply-and-merge.test.mjs` 验证逐个交接与正文归属。Windows/WSL 共 20 组测试通过（未发布）。
