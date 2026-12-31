@@ -1,4 +1,6 @@
-# 任务弹窗插件交付验收报告 0.5.3
+# 任务弹窗插件交付验收报告 0.5.4
+
+> **当前版本增量（0.5.4，2026-12-31）**：修复 0.5.3 更名后真实 DSH 界面不显示任务弹窗的问题。原因是 `client.js` 仍以旧名 `task-window-popup` 调用 `window.__ModuleLoader__.load`，而客户端加载器期待与 `package.json.name` 一致的 `dsh-task-window-popup`，导致 bundle 被判为未注册并把旧工厂重复登记。现仅把 bundle 注册 id 与导出插件名改为新包名；内部语言命名空间、API 路径、插件行 id、任务数据目录与浏览器本地存储键继续沿用旧名以保持兼容。客户端测试 harness 强制校验 bundle id 与插件名和包名一致，并新增 `tests/client-bundle-identity.test.mjs`；Windows 与 WSL 全部 14 个测试文件通过，真实界面已验证恢复。
 
 > **当前版本增量（0.5.3，2026-12-31）**：npm 包名从 `task-window-popup` 改为 `dsh-task-window-popup`，GitHub Packages 包名同步为 `@johnson-learn/dsh-task-window-popup`，插件声明、英文显示名、发布工作流与市场条目同步更新。为保留已有任务数据，任务数据目录仍为 `plugin-data/task-window-popup/tasks.json`，内部 API 路径、插件行 id 与浏览器本地存储键保持原值。本版无功能逻辑改动，全部测试和包校验通过。
 >
@@ -11,7 +13,7 @@
 > **0.4.8 历史增量**：修复任务弹窗默认折叠与多进程状态覆盖。首次显示已完成的子任务或待复核任务时默认展开，同时保留用户手动折叠状态；宿主 index.js 增加跨进程锁（`${dataFile}.lock`）、事务内重载磁盘最新状态与写回，两个 Host 实例交替创建/修改任务均不丢失，并保留损坏主档从 `.bak` 恢复的路径。新增 `tests/preview-default-expanded.test.mjs`、`tests/concurrent-state-merge.test.mjs`。本文件下方为 0.3.14 历史复核报告，保留作审计记录。
 
 - 插件：`dsh-task-window-popup`（内部插件行 id 与数据目录仍沿用 `task-window-popup`）
-- 版本：`0.5.3`（下方 0.3.14 及更早为历史复核记录）
+- 版本：`0.5.4`（下方 0.3.14 及更早为历史复核记录）
 - 目标环境：DSH `>=0.2.2-rc.5 <0.5.0`；实测 `0.4.0-rc.1` / Desktop profile
 - 结论：**0.3.13 复评报告（`_eval/twp-1301-review-report.md`，1 个 P2 新回归）已闭环，且该回归在冻结的 0.3.13 快照上会变红。** 全量回归 `run-all-suites.mjs`：**TOTAL 41, PASSED 41, FAILED 0**。
 - 报告同时确认上一轮两条修复（表单 attempt 代次、旧账本未知字段按 null 跳过）均成立，与本次复核一致。

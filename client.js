@@ -1,10 +1,11 @@
 window.__ModuleLoader__.load({
-  id: 'task-window-popup',
+  id: 'dsh-task-window-popup',
   factory(require) {
     const React = require('react')
     const ReactDOM = require('react-dom')
     const h = React.createElement
 
+    // Runtime namespace kept for existing locales, routes, preferences, and data compatibility.
     const NS = 'task-window-popup'
     const API = '/task-window-popup/api'
     const POLL_MS = 1000
@@ -4144,7 +4145,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      name: NS,
+      name: 'dsh-task-window-popup',
       inject: ['slots', 'locale'],
       apply,
     }

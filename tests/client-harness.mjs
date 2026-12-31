@@ -2,8 +2,10 @@
 // The React/JSDOM modules are provided by the local review workspace; override
 // TWP_DEPS / TWP_JSDOM when running in another checkout.
 import path from 'node:path'
+import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
+const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const { JSDOM } = await import(
   process.env.TWP_JSDOM
   || 'file:///E:/deepseek_harness/temp/react-ssr-test/node_modules/jsdom/lib/api.js'
@@ -60,7 +62,10 @@ export async function createHarness(fetchImpl) {
   globalThis.fetch = fetchImpl
   let pluginModule = null
   window.__ModuleLoader__ = {
-    load({ factory }) {
+    load({ id, factory }) {
+      if (id !== packageJson.name) {
+        throw new Error(`Client bundle id ${JSON.stringify(id)} does not match package name ${JSON.stringify(packageJson.name)}`)
+      }
       pluginModule = factory((name) => {
         if (name === 'react') return React
         if (name === 'react-dom') return depsRequire('react-dom')
@@ -69,6 +74,9 @@ export async function createHarness(fetchImpl) {
     },
   }
   await import(SNAPSHOT + '?rev=' + Math.random().toString(36).slice(2))
+  if (pluginModule.name !== packageJson.name) {
+    throw new Error(`Client plugin name ${JSON.stringify(pluginModule.name)} does not match package name ${JSON.stringify(packageJson.name)}`)
+  }
   const slots = new Map()
   const dictionaries = new Map()
   pluginModule.apply({
