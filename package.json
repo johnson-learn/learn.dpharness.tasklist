@@ -27,6 +27,7 @@
     "node": ">=20"
   },
   "scripts": {
+    "check": "node scripts/quality-gates.mjs",
     "test": "node tests/run-regression.mjs",
     "test:matrix": "node tests/state-machine-matrix.test.mjs"
   },
