@@ -69,7 +69,7 @@ jobs:
               console.error("::error::repository manifest must not be private");
               process.exit(1);
             }
-            p.name = "@johnson-learn/task-window-popup";
+            p.name = "@johnson-learn/dsh-task-window-popup";
             p.publishConfig = { registry: "https://npm.pkg.github.com", access: "public" };
             fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");
             console.log("staged name:", p.name, "version:", p.version);
@@ -98,7 +98,7 @@ jobs:
               console.error("::error::unexpected manifest keys changed: " + unexpected.join(", "));
               process.exit(1);
             }
-            if (b.name !== "@johnson-learn/task-window-popup") {
+            if (b.name !== "@johnson-learn/dsh-task-window-popup") {
               console.error("::error::staged name is wrong"); process.exit(1);
             }
             console.log("manifest diff is exactly name and publishConfig");
@@ -116,7 +116,7 @@ jobs:
         run: |
           set -eu
           version=$(node -p "require('/tmp/stage/pkg/package.json').version")
-          if npm view "@johnson-learn/task-window-popup@${version}" version \
+          if npm view "@johnson-learn/dsh-task-window-popup@${version}" version \
                --registry https://npm.pkg.github.com >/dev/null 2>&1; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "already published: $version"
@@ -139,7 +139,7 @@ jobs:
         run: |
           set -eu
           version=$(node -p "require('/tmp/stage/pkg/package.json').version")
-          npm view "@johnson-learn/task-window-popup@${version}" version \
+          npm view "@johnson-learn/dsh-task-window-popup@${version}" version \
             --registry https://npm.pkg.github.com
 
       # The registry is the only place a consumer actually gets bytes from, so
@@ -155,7 +155,7 @@ jobs:
           version=$(node -p "require('/tmp/stage/pkg/package.json').version")
           rm -rf /tmp/published && mkdir -p /tmp/published
           cd /tmp/published
-          npm pack "@johnson-learn/task-window-popup@${version}" \
+          npm pack "@johnson-learn/dsh-task-window-popup@${version}" \
             --registry https://npm.pkg.github.com >/dev/null 2>&1
           tarball=$(ls ./*.tgz)
           echo "downloaded: $tarball ($(wc -c < "$tarball") bytes)"
@@ -201,7 +201,7 @@ jobs:
               console.error("::error::published manifest changed: " + unexpected.join(", "));
               process.exit(1);
             }
-            if (b.name !== "@johnson-learn/task-window-popup") {
+            if (b.name !== "@johnson-learn/dsh-task-window-popup") {
               console.error("::error::published name is wrong: " + b.name);
               process.exit(1);
             }

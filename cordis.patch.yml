@@ -1,5 +1,5 @@
-# task-window-popup: inserts the Host half into the profile's layer stack.
+# dsh-task-window-popup: inserts the Host half into the profile's layer stack.
 - insert:
     - id: task-window-popup
-      name: task-window-popup
+      name: dsh-task-window-popup
       config: {}

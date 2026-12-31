@@ -1,6 +1,6 @@
 name: publish-npm
 
-# Publish the unscoped `task-window-popup` package to the public npm registry.
+# Publish the unscoped `dsh-task-window-popup` package to the public npm registry.
 # The awesome-dsh-plugin market index only discovers packages on
 # registry.npmjs.org. Add an npm granular token as the repository secret
 # NPM_TOKEN before running this workflow; without it the job succeeds but skips
@@ -74,8 +74,8 @@ jobs:
           node --input-type=module -e '
             import fs from "node:fs";
             const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            if (p.name !== "task-window-popup") {
-              console.error("::error::package name must be task-window-popup");
+            if (p.name !== "dsh-task-window-popup") {
+              console.error("::error::package name must be dsh-task-window-popup");
               process.exit(1);
             }
             if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(p.version)) {
@@ -96,7 +96,7 @@ jobs:
         run: |
           set -eu
           version=$(node -p "require('./package.json').version")
-          if npm view "task-window-popup@${version}" version >/dev/null 2>&1; then
+          if npm view "dsh-task-window-popup@${version}" version >/dev/null 2>&1; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "already published on npmjs: $version"
           else
@@ -121,7 +121,7 @@ jobs:
           set -eu
           version=$(node -p "require('./package.json').version")
           for attempt in 1 2 3 4 5 6; do
-            if info=$(npm view "task-window-popup@${version}" name version repository.url dist.integrity 2>/dev/null); then
+            if info=$(npm view "dsh-task-window-popup@${version}" name version repository.url dist.integrity 2>/dev/null); then
               printf '%s\n' "$info"
               exit 0
             fi
@@ -131,13 +131,13 @@ jobs:
           # maintainer approves it with 2FA, while the registry exposes a
           # 0.0.0-stage placeholder. Do not report a red build for a release
           # that was accepted for review; surface it as a notice instead.
-          if npm view task-window-popup dist-tags --json 2>/dev/null | grep -q '0.0.0-stage'; then
-            echo "::notice title=npmjs staged release::task-window-popup@${version} was accepted by npm but is awaiting maintainer 2FA approval in the npmjs.com Staged Packages tab. It is not live yet."
+          if npm view dsh-task-window-popup dist-tags --json 2>/dev/null | grep -q '0.0.0-stage'; then
+            echo "::notice title=npmjs staged release::dsh-task-window-popup@${version} was accepted by npm but is awaiting maintainer 2FA approval in the npmjs.com Staged Packages tab. It is not live yet."
             exit 0
           fi
-          if npm stage list --json 2>/dev/null | grep -q 'task-window-popup'; then
-            echo "::notice title=npmjs staged release::task-window-popup@${version} is staged in npmjs.com and awaiting maintainer 2FA approval in the Staged Packages tab."
+          if npm stage list --json 2>/dev/null | grep -q 'dsh-task-window-popup'; then
+            echo "::notice title=npmjs staged release::dsh-task-window-popup@${version} is staged in npmjs.com and awaiting maintainer 2FA approval in the Staged Packages tab."
             exit 0
           fi
-          echo "::error title=npmjs verification failed::task-window-popup@${version} is not visible after submission."
+          echo "::error title=npmjs verification failed::dsh-task-window-popup@${version} is not visible after submission."
           exit 1
