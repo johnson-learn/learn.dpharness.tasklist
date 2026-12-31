@@ -52,6 +52,8 @@ window.__ModuleLoader__.load({
       statusInProgress: '进行中',
       statusDraftPending: '待整理',
       statusDraftInProgress: '整理中',
+      statusReplyPending: '待答复',
+      statusReplyQueued: '排队待答',
       statusCompleted: '已完成',
       statusCancelled: '已取消',
       statusAwaiting: '待确认',
@@ -169,6 +171,8 @@ window.__ModuleLoader__.load({
       statusInProgress: 'In progress',
       statusDraftPending: 'To triage',
       statusDraftInProgress: 'Triaging',
+      statusReplyPending: 'Replying',
+      statusReplyQueued: 'Queued answer',
       statusCompleted: 'Completed',
       statusCancelled: 'Cancelled',
       statusAwaiting: 'Awaiting',
@@ -1215,6 +1219,8 @@ window.__ModuleLoader__.load({
       // item. Showing "待开始/进行中" here made an unclassified user message
       // look like a committed task. Keep its triage phase distinct from work.
       if (task.autoDraft === true) {
+        if (task.replyPending === true) return 'reply_pending'
+        if (task.replyQueued === true) return 'reply_queued'
         return task.status === 'in_progress' ? 'draft_in_progress' : 'draft_pending'
       }
       if (task.status === 'in_progress') return 'in_progress'
@@ -1233,6 +1239,10 @@ window.__ModuleLoader__.load({
           return t('statusDraftInProgress')
         case 'draft_pending':
           return t('statusDraftPending')
+        case 'reply_pending':
+          return t('statusReplyPending')
+        case 'reply_queued':
+          return t('statusReplyQueued')
         case 'completed':
           return t('statusCompleted')
         case 'cancelled':

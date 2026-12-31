@@ -562,6 +562,12 @@ function normalizeTask(raw) {
           if (typeof sub.requestPlacement === 'string' && sub.requestPlacement !== '') {
             normalized.requestPlacement = sub.requestPlacement
           }
+          if (typeof sub.sourceDraftId === 'string' && sub.sourceDraftId !== '') {
+            normalized.sourceDraftId = sub.sourceDraftId
+          }
+          if (typeof sub.sourceRequestMessageId === 'string' && sub.sourceRequestMessageId !== '') {
+            normalized.sourceRequestMessageId = sub.sourceRequestMessageId
+          }
           return normalized
         })
         .filter(Boolean)
@@ -591,6 +597,22 @@ function normalizeTask(raw) {
   const kind = raw.kind === 'scheduled' || scheduleId !== '' ? 'scheduled' : 'manual'
   const reviewRequired = raw.reviewRequired === true || subtasks.some((sub) => sub.autoFinalized === true)
   const rawStatus = STATUSES.includes(raw.status) ? raw.status : 'pending'
+  // 0.5.6 closed direct answers with archived=true even after their visible
+  // final reply had actually been delivered. That made a first/only Q&A
+  // request disappear and left an empty popup. Restore only delivered answer
+  // receipts (replyDeliveredAt is proof of delivery); pre-delivery audit rows
+  // from older builds stay hidden. The in-memory normalization repairs legacy
+  // data on every read without rewriting the user's file just to display it.
+  const deliveredAnswerReceipt =
+    raw.archived === true &&
+    raw.autoDraft !== true &&
+    kind === 'manual' &&
+    rawStatus === 'completed' &&
+    raw.triageOutcome === 'answered' &&
+    raw.replyPending !== true &&
+    Number.isFinite(Number(raw.replyDeliveredAt)) &&
+    Number(raw.replyDeliveredAt) > 0 &&
+    subtasks.length === 0
   // Older records predate the tombstone ledger; their request ids live only on
   // the surviving subtasks, so seed the ledger from them for forward replays.
   const storedKeys = normalizeSubtaskKeysWithLegacy(raw.requestKeys, raw.requestLog)
@@ -627,7 +649,7 @@ function normalizeTask(raw) {
       ? raw.history.map(normalizeHistoryRun).filter(Boolean).slice(-10)
       : [],
     reviewRequired,
-    title: raw.title.trim(),
+    title: stripDerivedRootOrdinal(raw.title),
     notes,
     priority: PRIORITIES.includes(raw.priority) ? raw.priority : 'medium',
     status: rawStatus === 'completed' && reviewRequired ? 'needs_review' : rawStatus,
@@ -650,11 +672,67 @@ function normalizeTask(raw) {
           : null,
     nextAction: typeof raw.nextAction === 'string' ? raw.nextAction : '',
     planChange: typeof raw.planChange === 'string' ? raw.planChange : '',
+    // Every genuine user message owns an independent intake draft. Keep the full
+    // original request separate from its short display title so later turns can
+    // classify the message against the task list. Closing an intake records an
+    // outcome; it never physically erases the request record.
+    requestText: typeof raw.requestText === 'string' ? raw.requestText : '',
+    requestMessageId:
+      typeof raw.requestMessageId === 'string'
+        ? raw.requestMessageId
+        : raw.autoDraft === true && typeof raw.autoDraftMessageId === 'string'
+          ? raw.autoDraftMessageId
+          : '',
+    requestSourceKind: typeof raw.requestSourceKind === 'string' ? raw.requestSourceKind : '',
+    triageOutcome: typeof raw.triageOutcome === 'string' ? raw.triageOutcome : '',
+    triageTargetId: typeof raw.triageTargetId === 'string' ? raw.triageTargetId : '',
+    triageNote: typeof raw.triageNote === 'string' ? raw.triageNote : '',
+    triageAt: Number.isFinite(Number(raw.triageAt)) && Number(raw.triageAt) > 0 ? Number(raw.triageAt) : null,
+    archived: raw.archived === true && !deliveredAnswerReceipt,
+    // An `answered` draft stays open until a user-visible assistant answer is
+    // actually delivered. Treating the classification itself as delivery closed
+    // the card while the user could still see only searches and an empty reply.
+    replyPending:
+      raw.replyPending === true &&
+      raw.autoDraft === true &&
+      raw.archived !== true &&
+      (raw.status === 'pending' || raw.status === 'in_progress'),
+    // A simple Q&A classified while older manual work is unfinished is queued
+    // in list order. It becomes replyPending only when its turn reaches front.
+    replyQueued:
+      raw.replyQueued === true &&
+      raw.replyPending !== true &&
+      raw.autoDraft === true &&
+      raw.archived !== true &&
+      raw.triageOutcome === 'answered' &&
+      (raw.status === 'pending' || raw.status === 'in_progress'),
+    // A visible assistant message only closes the specific reply the runtime
+    // has handed to the model. A task's own closing prose is not an answer to
+    // whichever queued Q&A happened to follow it.
+    replyDeliveryArmed:
+      raw.replyDeliveryArmed === true &&
+      raw.replyPending === true &&
+      raw.autoDraft === true &&
+      raw.archived !== true &&
+      raw.triageOutcome === 'answered' &&
+      (raw.status === 'pending' || raw.status === 'in_progress'),
+    replyDeliveredAt:
+      Number.isFinite(Number(raw.replyDeliveredAt)) && Number(raw.replyDeliveredAt) > 0
+        ? Number(raw.replyDeliveredAt)
+        : null,
+    // A direct answer is only a fast path for one atomic, simple request.
+    // Count top-level tool work performed while the intake draft is still being
+    // classified, so a multi-source research report cannot be relabelled as a
+    // quick answer after the fact. `directAnswerRevoked` records the stricter
+    // violation: doing more tool work after registering an answered draft.
+    intakeToolCalls:
+      Number.isFinite(Number(raw.intakeToolCalls)) && Number(raw.intakeToolCalls) >= 0
+        ? Math.floor(Number(raw.intakeToolCalls))
+        : 0,
+    directAnswerRevoked: raw.directAnswerRevoked === true,
     // A genuine user message opens a provisional task card before the model has
-    // had a chance to call `create`. The flag survives restarts until the model
-    // or the user explicitly edits the task (which consumes the draft), so a
-    // delayed `create` can claim the SAME visible card instead of adding a
-    // duplicate. Old records default to an ordinary authored task.
+    // had a chance to classify it. Old records default to an ordinary authored
+    // task. `autoDraftMessageId` is retained for compatibility with earlier data.
     autoDraft: raw.autoDraft === true,
     autoDraftMessageId: typeof raw.autoDraftMessageId === 'string' ? raw.autoDraftMessageId : '',
     callsSinceCheck: Number.isFinite(Number(raw.callsSinceCheck)) && Number(raw.callsSinceCheck) >= 0
@@ -1326,6 +1404,13 @@ function taskHoldsStep(task) {
 // is a genuine question, and only that one is left to the user.
 function needsContinuation(task) {
   if (task === null || task === undefined) return false
+  if (task.archived === true) return false
+  // An unclassified user request is unfinished intake work even while it is
+  // queued behind another task. It needs the model to classify it, not to mark
+  // it running or to ignore it because its holder is someone else.
+  if (task.autoDraft === true) {
+    return isPendingReplyDraft(task) || isQueuedReplyDraft(task) || isUnclaimedAutoDraft(task, task.sessionId || '')
+  }
   // Scheduled runs are driven by their own occurrence, not by auto-continue: a
   // turn that ends must not re-arm yesterday's reminder.
   if (task.kind !== 'manual') return false
@@ -1353,15 +1438,59 @@ function resumeForContinuation(task) {
 // how a session ended up with two tasks claiming the same step.
 function continuationTarget(sessionId) {
   reviveStalledSession(sessionId)
+  // Process intake cards in visible list order before resuming the holder. A
+  // later message must not jump ahead of an earlier unclassified one, and a
+  // queued draft still has to be triaged even when another task owns the step.
+  const pendingDraft = state.tasks.find(
+    (task) =>
+      task.sessionId === sessionId &&
+      (isPendingReplyDraft(task) || isUnclaimedAutoDraft(task, sessionId)),
+  )
+  if (pendingDraft !== undefined) return pendingDraft
   const holder = sessionStepHolder(sessionId)
-  if (holder === undefined) return undefined
-  return needsContinuation(holder) ? holder : undefined
+  if (holder !== undefined) return needsContinuation(holder) ? holder : undefined
+  // A queued answer is handed to the model only here, at turn-stopping, after
+  // every earlier manual item is finished (including its closing answer).
+  const queuedReply = state.tasks.find(
+    (task) =>
+      task.sessionId === sessionId &&
+      isQueuedReplyDraft(task) &&
+      hasEarlierUnfinishedManualWork(task) === undefined &&
+      !hasRunningStepInSession(sessionId, task.id),
+  )
+  return queuedReply
 }
 
 // Compose the message that keeps the turn alive. It states the current step and
 // the remaining count so the model resumes the plan instead of re-planning, and
 // it names the exact tool arguments so the next step is unambiguous.
 function continuationText(task, active) {
+  if (task.autoDraft === true) {
+    if (isPendingReplyDraft(task)) {
+      return [
+        '<system-reminder>',
+        `AUTO-CONTINUE: the request draft "${clipText(task.title, 100)}" (${task.id}) has been classified as a direct answer, but NO USER-VISIBLE ANSWER HAS BEEN DELIVERED YET.`,
+        'ORIGINAL REQUEST:',
+        clipText(task.requestText || task.title, 1800),
+        'Deliver the complete answer to this request NOW in a normal assistant text message. The plugin only closes this card into its completed answer record and advances to the next request after visible text is delivered. Do not call task_window create/update/check/triage for another task while this reply is pending; only task_window list is allowed until you answer. If you reply with only a tool call or reasoning, the user still has not received an answer.',
+        '</system-reminder>',
+      ].join('\n')
+    }
+    return [
+      '<system-reminder>',
+      `AUTO-CONTINUE: this user message is an unclassified request draft ("${clipText(task.title, 100)}", ${task.id}, status ${task.status}).`,
+      'ORIGINAL REQUEST:',
+      clipText(task.requestText || task.title, 1800),
+      `Direct-answer budget used: ${Number(task.intakeToolCalls) || 0}/${DIRECT_ANSWER_MAX_INTAKE_TOOLS} non-task tool calls. The direct-answer fast path is ONLY for one atomic, simple question. Research, multi-source comparison, comprehensive analysis, reports, and other multi-step work are formal tasks: call create(taskId) with 3–7 concrete subtasks BEFORE doing their research, then execute and check each subtask. Do not do research under an unclassified draft and then mark it answered.`,
+      ...(directAnswerGateReason(task) === '' ? [] : [`DIRECT_ANSWER_BLOCKED: ${directAnswerGateReason(task)}. You MUST adopt this draft with create(taskId) and concrete subtasks now; triage_draft answered is refused.`]),
+      'Before closing this turn, classify the OLDEST pending request draft with task_window list and compare its full original text with the existing task list:',
+      `- merge into an existing task: {"action":"triage_draft","taskId":"${task.id}","outcome":"merged","targetTaskId":"<existing task id>","note":"<what to update>"}`,
+      `- duplicate/answered/out of scope: triage_draft with outcome "duplicate", "answered", or "dismissed" and note. "answered" never jumps the queue: if this is the earliest unfinished manual item it becomes 待答复 and you deliver the visible answer in the next assistant message; otherwise it becomes 排队待答 and waits until all earlier manual tasks finish. Delivery keeps it as a visible completed answer record. "duplicate" and "dismissed" close and hide the draft immediately.`,
+      `- genuinely new independent task: {"action":"create","taskId":"${task.id}","title":"<title>","subtasks":[...]}`,
+      'Never delete an unclassified request draft with delete or clear_all. Do not turn every message into a new task or let task B/C jump ahead of A. Process every pending draft in list order; after triaging, return to the original holder and continue its next unfinished step.',
+      '</system-reminder>',
+    ].join('\n')
+  }
   const total = task.subtasks.length
   const done = task.subtasks.filter((sub) => sub.status === 'completed').length
   const remaining = task.subtasks.filter((sub) => sub.status === 'pending').length
@@ -1436,6 +1565,10 @@ function maybeContinueTurnLocked(agent, sessionId) {
     status: task.status,
     reviewRequired: task.reviewRequired,
     updatedAt: task.updatedAt,
+    replyPending: task.replyPending,
+    replyQueued: task.replyQueued,
+    replyDeliveryArmed: task.replyDeliveryArmed,
+    replyDeliveredAt: task.replyDeliveredAt,
     subtasks: task.subtasks.map((sub) => ({
       id: sub.id,
       status: sub.status,
@@ -1448,6 +1581,10 @@ function maybeContinueTurnLocked(agent, sessionId) {
     task.status = before.status
     task.reviewRequired = before.reviewRequired
     task.updatedAt = before.updatedAt
+    task.replyPending = before.replyPending
+    task.replyQueued = before.replyQueued
+    task.replyDeliveryArmed = before.replyDeliveryArmed
+    task.replyDeliveredAt = before.replyDeliveredAt
     for (const saved of before.subtasks) {
       const sub = task.subtasks.find((item) => item.id === saved.id)
       if (sub === undefined) continue
@@ -1471,6 +1608,39 @@ function maybeContinueTurnLocked(agent, sessionId) {
       }
     }
     return false
+  }
+  if (task.autoDraft === true) {
+    const handingOffQueuedReply = isQueuedReplyDraft(task)
+    if (handingOffQueuedReply && !activateQueuedReplyDraft(task)) return false
+    const awaitingVisibleAnswer = handingOffQueuedReply || isPendingReplyDraft(task)
+    // Arming is scoped to this one explicit handoff. Finalization refuses to
+    // credit text to a reply the runtime has not handed over yet.
+    if (awaitingVisibleAnswer) task.replyDeliveryArmed = true
+    if (awaitingVisibleAnswer) {
+      try {
+        saveState()
+      } catch (error) {
+        console.error('[task-window-popup] could not persist the reply handoff:', error)
+        restoreBefore()
+        return false
+      }
+    }
+    try {
+      agent.steer(continuationMessage(task, undefined))
+    } catch (error) {
+      console.error('[task-window-popup] could not steer an intake draft:', error)
+      if (awaitingVisibleAnswer) {
+        restoreBefore()
+        try {
+          saveState()
+        } catch {
+          // The in-memory rollback is already complete.
+        }
+      }
+      return false
+    }
+    autoContinueCount.set(sessionId, used + 1)
+    return true
   }
   // Nothing left to start means the state, not the model, is stuck; repair first
   // so the steered step has a concrete current subtask. A task parked in a review
@@ -1708,6 +1878,9 @@ function hasUnfinishedWork(task) {
 // from the window while anything else in the session is still outstanding: the
 // plan is a record of the whole request, not only of the current step.
 function retainAcrossTurns(task, alsoKeepCompleted = false) {
+  // Closed intake records are an audit ledger, never rendered as tasks and
+  // never pruned by turn-boundary housekeeping.
+  if (task.archived === true) return true
   // An unclaimed auto-draft is provisional: once the turn closed without any
   // work or an explicit task edit, it must disappear at the next turn start
   // even if completed siblings keep the rest of the window alive. Unfinished
@@ -1893,7 +2066,11 @@ function hasRunningStepInSession(sessionId, exceptTaskId) {
 function promoteQueuedTask(task, { ignoreOtherRunning = false } = {}) {
   if (task === null || task === undefined) return false
   if (task.parked === true) return false
-  if (task.status !== 'pending') return false
+  const canStart =
+    task.status === 'pending' ||
+    (task.kind === 'manual' && task.autoDraft !== true && task.status === 'needs_review')
+  if (!canStart) return false
+  const previousStatus = task.status
   if (!Array.isArray(task.subtasks)) return false
   const planless = isPlanlessManualTask(task)
   if (task.subtasks.length === 0 && !planless) return false
@@ -1907,7 +2084,7 @@ function promoteQueuedTask(task, { ignoreOtherRunning = false } = {}) {
   }
   const started = ensureActiveSubtask(task)
   if (started === null) {
-    task.status = 'pending'
+    task.status = previousStatus
     return false
   }
   task.updatedAt = nowMs()
@@ -1970,11 +2147,20 @@ function reviveStalledSession(sessionId) {
       task.sessionId === sessionId &&
       task.kind === 'manual' &&
       task.parked !== true &&
-      (task.status === 'in_progress' || task.status === 'pending') &&
+      // Only repair a task that is ALREADY the running holder. Pending tasks
+      // (including 排队待答 and older unclassified drafts) must be chosen by the
+      // ordered promotion below; promoting a later pending draft here used to
+      // bypass both an earlier queued reply and the single-holder rule.
+      task.status === 'in_progress' &&
       Array.isArray(task.subtasks) &&
       activeSubtask(task) === undefined &&
       (task.subtasks.length === 0 || task.subtasks.some((sub) => sub.status === 'pending')) &&
-      !isAwaitingConfirmation(task),
+      !isAwaitingConfirmation(task) &&
+      // A classified simple reply waiting behind older work is not a stalled
+      // task. reviveStalledSession must not flip it to a holder early; the
+      // ordered promotion below hands it the slot only at its turn AND updates
+      // replyQueued/replyPending together.
+      !isQueuedReplyDraft(task),
   )
   if (candidate === undefined) return false
   const previous = candidate.status
@@ -2011,18 +2197,29 @@ function promoteQueuedTasks() {
       .filter(
         (task) =>
           task.sessionId === sessionId &&
-          promoteQueuedCandidate(task),
+          (isQueuedReplyDraft(task) || promoteQueuedCandidate(task)),
       )
     const next = queued[0]
-    if (next !== undefined && promoteQueuedTask(next, { ignoreOtherRunning: true })) {
-      changed = true
-    }
+    if (next === undefined) continue
+    // A queued direct answer is not activated when another task merely finishes
+    // a tool check. The finishing task may still be about to emit its own
+    // closing answer; the turn-stopping hook hands the reply over afterwards.
+    if (isQueuedReplyDraft(next)) continue
+    if (promoteQueuedTask(next, { ignoreOtherRunning: true })) changed = true
   }
   return changed
 }
 
 function promoteQueuedCandidate(task) {
+  if (isQueuedReplyDraft(task)) return false
   const planlessManual = isPlanlessManualTask(task) && task.status === 'pending'
+  // A manual task in needs_review can still owe real queued work: the status
+  // records review debt for earlier auto-finalized steps, not a user pause.
+  // Leaving it out stranded the remaining tasks after its holder disappeared,
+  // or let a later pending row jump ahead. Scheduled runs stay excluded: their
+  // needs_review belongs to a finished occurrence and is re-armed by the next run.
+  const manualReviewResume =
+    task.kind === 'manual' && task.autoDraft !== true && task.status === 'needs_review'
   return (
     // A parked task is not waiting for its turn; the user took it out of the
     // rotation on purpose, so the queue repair must leave it alone.
@@ -2031,7 +2228,7 @@ function promoteQueuedCandidate(task) {
     // check; this repair is what puts it back, so it must cover scheduled tasks.
     // Re-arming a FINISHED run is prevented elsewhere: a finished run is
     // needs_review/completed, and auto-continue is manual-only.
-    task.status === 'pending' &&
+    (task.status === 'pending' || manualReviewResume) &&
     Array.isArray(task.subtasks) &&
     activeSubtask(task) === undefined &&
     (
@@ -2079,9 +2276,36 @@ function clipText(value, max) {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text
 }
 
+// Task ordinals ("一、", "二、" ...) are derived by the renderer from list
+// position. Models sometimes copy the rendered ordinal into a title after a
+// previous row was archived or reordered; storing it makes the UI display
+// "二、二、…" when the row later moves. Keep the semantic title only. Do not
+// strip decimal or version-like prefixes: only a Chinese ordinal followed by
+// the list delimiter is derived numbering.
+const DERIVED_ROOT_ORDINAL = /^\s*[零〇一二三四五六七八九十百千两]+、\s*/u
+function stripDerivedRootOrdinal(value) {
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  const stripped = trimmed.replace(DERIVED_ROOT_ORDINAL, '').trim()
+  return stripped === '' ? trimmed : stripped
+}
+
 function checkpointText(task) {
   if (task === null || task === undefined) return ''
   const active = activeSubtask(task)
+  if (task.autoDraft === true && isUnclaimedAutoDraft(task, task.sessionId || '')) {
+    const directGate = directAnswerGateReason(task)
+    const directUsed = Number(task.intakeToolCalls) || 0
+    return '\nSELF-STATE: unclassified user request draft.'
+      + `\nRead its original request and classify it with task_window {"action":"triage_draft","taskId":"${task.id}","outcome":"merged|duplicate|answered|dismissed","targetTaskId":"<existing task if needed>","note":"<why>"} or adopt it with create(taskId) if it needs an independent plan.`
+      + `\nDirect-answer fast path: ONLY for one simple, atomic reply needing at most ${DIRECT_ANSWER_MAX_INTAKE_TOOLS} lightweight tool calls (used ${directUsed}/${DIRECT_ANSWER_MAX_INTAKE_TOOLS}). Research, multi-source comparison, comprehensive analysis, reports, or multi-step deliverables must call create(taskId) BEFORE researching.`
+      + `${directGate === '' ? '' : `\nDIRECT_ANSWER_BLOCKED: ${directGate}. Call create(taskId) with 3–7 concrete subtasks now; do not continue researching under this draft.`}`
+      + '\nDo not delete an unclassified draft, and do not add plan subtasks before classifying it.'
+  }
+  if (task.autoDraft === true && isPendingReplyDraft(task)) {
+    return '\nSELF-STATE: pending direct answer for an answered request draft.'
+      + `\nDeliver the user-visible answer for: ${clipText(task.requestText || task.title, 400)}`
+      + '\nDelivery turns this draft into a visible completed answer record; do not delete it or start another task first.'
+  }
   if (active === undefined) {
     if (isPlanlessHolder(task)) {
       return '\nSELF-STATE: no subtasks planned yet.'
@@ -2110,7 +2334,24 @@ function selfStateText(task, active) {
   const lines = [
     `Task self-state: ${clipText(task.title, 100)}`,
   ]
-  if (active === null || active === undefined) {
+  if (task.autoDraft === true && isUnclaimedAutoDraft(task, task.sessionId || '')) {
+    const triageLabel = task.status === 'pending' ? '待整理' : '整理中'
+    lines.push(`Current: unclassified user request draft (${triageLabel}; ${task.id})`)
+    lines.push(`Original request: ${clipText(task.requestText || task.title, 600)}`)
+    lines.push(`Task id: ${task.id}`)
+    const directUsed = Number(task.intakeToolCalls) || 0
+    const directGate = directAnswerGateReason(task)
+    lines.push(`Direct-answer budget: ${directUsed}/${DIRECT_ANSWER_MAX_INTAKE_TOOLS} lightweight tool calls used. The answered fast path is ONLY for one simple atomic reply; research, multi-source comparison, comprehensive analysis, progress reports, or other multi-step work must be adopted with create(taskId) BEFORE doing research.`)
+    if (directGate !== '') {
+      lines.push(`DIRECT_ANSWER_BLOCKED: ${directGate}. Stop researching under this draft; call create(taskId) with 3–7 concrete, checkable subtasks now.`)
+    }
+    lines.push('Next action: read the ORIGINAL REQUEST and compare it with existing tasks. Classify with task_window triage_draft (merged/duplicate require targetTaskId; answered/dismissed need a note), or adopt genuinely new work with create(taskId). Do not delete the draft or add plan subtasks before classifying it.')
+  } else if (task.autoDraft === true && isPendingReplyDraft(task)) {
+    lines.push(`Current: pending direct answer (待答复; ${task.id})`)
+    lines.push(`Original request: ${clipText(task.requestText || task.title, 600)}`)
+    lines.push(`Task id: ${task.id}`)
+    lines.push('Next action: deliver the complete user-visible answer now in a normal assistant message. Delivery keeps this draft as a visible completed answer record; task-control calls are blocked until then.')
+  } else if (active === null || active === undefined) {
     if (task.reviewRequired === true || task.status === 'needs_review') {
       const reviewItems = task.subtasks.filter((sub) => sub.autoFinalized === true).slice(0, 3)
       lines.push(`Current: needs review (${reviewItems.length} auto-finalized subtask(s)${reviewItems.length === 0 ? '; plan is incomplete' : ''})`)
@@ -2172,6 +2413,8 @@ function noticeSignature(task, active) {
     task.reviewRequired === true ? 'review' : '',
     active === undefined || active === null ? 'none' : active.id,
     active === undefined || active === null ? '' : clipText(active.evidence || '', 120),
+    task.autoDraft === true ? String(Number(task.intakeToolCalls) || 0) : '',
+    task.directAnswerRevoked === true ? 'direct-answer-revoked' : '',
   ].join('|')
 }
 
@@ -2256,11 +2499,9 @@ function reconcileTurnEndLocked(sessionId, reasonKind) {
           task.reviewRequired = true
           task.nextAction = 'No subtasks were planned; add 3–7 subtasks with doneWhen on the next run.'
         } else if (task.autoDraft === true) {
-          // The model never claimed or planned the provisional card. Mark it
-          // cancelled rather than falsely completed; retainAcrossTurns drops it
-          // at the next turn start instead of leaving a dead task behind.
-          task.status = 'cancelled'
-          task.nextAction = ''
+          // An unclassified request is intake work, not a failed plan. Keep its
+          // status and original text untouched so the next step can triage it.
+          continue
         } else {
           task.status = 'completed'
         }
@@ -2323,20 +2564,9 @@ function reconcileTurnEndLocked(sessionId, reasonKind) {
     task.updatedAt = nowMs()
     changed = true
   }
-  // A planless draft queued behind another holder used to be skipped above
-  // (status pending, no active subtask), so it survived the normal turn end as
-  // an apparently open task. If the assistant did not triage it during the
-  // turn it belongs to, it is not unfinished work: cancel it so turn/start can
-  // remove the stale placeholder instead of piling copies up in the list.
-  if (normal) {
-    for (const task of state.tasks) {
-      if (task.sessionId !== sessionId || !isUnclaimedAutoDraft(task, sessionId)) continue
-      task.status = 'cancelled'
-      task.nextAction = ''
-      task.updatedAt = nowMs()
-      changed = true
-    }
-  }
+  // Unclassified request drafts are real pending intake work. Do not cancel or
+  // prune them at turn end: the continuation hook below will steer the agent
+  // to classify them on the next step. Only triage_draft records their closure.
   // The task that held this session's current step may have just finished, so
   // whoever was queued behind it inherits the step now. Doing this here is what
   // turns "queued" into "pending until its turn" instead of "pending forever".
@@ -2638,6 +2868,21 @@ function ensureScheduledTasksLocked(sessionId, text, ctx, sourceKind) {
 const AUTO_DRAFT_SOURCE_KINDS = new Set(['user', 'retry', 'im'])
 const AUTO_DRAFT_FALLBACK_TITLE = '待拆解的用户请求'
 const AUTO_DRAFT_TITLE_MAX_CHARS = 72
+// A weather lookup can legitimately take one search plus one fetch. Anything
+// beyond this is multi-step work and belongs in a formal, checkable plan.
+const DIRECT_ANSWER_MAX_INTAKE_TOOLS = 2
+// Conservative, explicit deliverable wording that is never one atomic quick
+// answer, even if the model believes it can answer from memory. We do not try
+// to classify every sentence; the tool-call budget catches research-heavy work
+// and these unambiguous report/synthesis patterns close the zero-tool loophole.
+const FORMAL_WORK_PATTERNS = [
+  /(?:综合|全面|系统|深入|详细|深度|整体|多维度|多来源|跨来源|横向)\s*(?:分析|研究|调研|梳理|比较|评估|综述)/u,
+  /(?:调研|研究|撰写|编写|产出|生成|整理|提交).{0,24}(?:报告|分析|综述|方案|建议|白皮书|简报|专报)/u,
+  /(?:最新|近期)(?:进展|动态|情况).{0,24}(?:分析|梳理|汇总|整理|综述|报告|比较)/u,
+  /\b(?:comprehensive|in[- ]depth|multi[- ]source|detailed)\s+(?:analysis|research|report|review|assessment|comparison)\b/i,
+  /\b(?:research|investigate|analy[sz]e|survey|review)\b.{0,48}\b(?:latest|developments|progress|landscape|multiple sources|across sources|industry|market|technology|technologies)\b/i,
+  /\b(?:write|produce|prepare|deliver|create)\b.{0,32}\b(?:report|analysis|review|brief|whitepaper|recommendations)\b/i,
+]
 const AUTO_DRAFT_CLAIM_ACTIONS = new Set([
   'update_task',
   'add_subtask',
@@ -2649,7 +2894,6 @@ const AUTO_DRAFT_CLAIM_ACTIONS = new Set([
   'request_confirmation',
   'confirm',
   'set_status',
-  'delete',
 ])
 
 function autoDraftTitleFromText(text) {
@@ -2666,6 +2910,10 @@ function autoDraftTitleFromText(text) {
     : compact
 }
 
+function normalizeRequestText(text) {
+  return String(text === null || text === undefined ? '' : text).replace(/\r\n?/g, '\n')
+}
+
 function isUnclaimedAutoDraft(task, sessionId = '') {
   return (
     task !== null &&
@@ -2680,8 +2928,108 @@ function isUnclaimedAutoDraft(task, sessionId = '') {
     task.confirmation === null &&
     task.requiresConfirmation !== true &&
     task.reviewRequired !== true &&
+    task.archived !== true &&
+    task.replyPending !== true &&
+    task.replyQueued !== true &&
+    task.triageOutcome === '' &&
     (task.status === 'in_progress' || task.status === 'pending')
   )
+}
+
+// A direct answer is a two-phase obligation: classify it, then actually emit a
+// visible answer. Until that answer is delivered the draft must remain visible,
+// keep priority over newer requests, and block task-control calls that would let
+// the model wander off into another topic.
+function isPendingReplyDraft(task) {
+  return (
+    task !== null &&
+    task !== undefined &&
+    task.autoDraft === true &&
+    task.kind === 'manual' &&
+    task.scheduleId === '' &&
+    Array.isArray(task.subtasks) &&
+    task.subtasks.length === 0 &&
+    task.archived !== true &&
+    task.replyPending === true &&
+    task.replyQueued !== true &&
+    task.triageOutcome === 'answered' &&
+    (task.status === 'in_progress' || task.status === 'pending')
+  )
+}
+
+// A later simple Q&A can be classified promptly, but it may not be answered or
+// completed before earlier unfinished manual work. `排队待答` is registered
+// work awaiting its turn: it is neither an unclassified draft nor a delivery
+// obligation yet. The queue position is enforced by the runtime, not just prose.
+function isQueuedReplyDraft(task) {
+  return (
+    task !== null &&
+    task !== undefined &&
+    task.autoDraft === true &&
+    task.kind === 'manual' &&
+    task.scheduleId === '' &&
+    Array.isArray(task.subtasks) &&
+    task.subtasks.length === 0 &&
+    task.archived !== true &&
+    task.replyQueued === true &&
+    task.replyPending !== true &&
+    task.triageOutcome === 'answered' &&
+    (task.status === 'in_progress' || task.status === 'pending')
+  )
+}
+
+function hasEarlierUnfinishedManualWork(draft) {
+  const draftIndex = state.tasks.indexOf(draft)
+  if (draftIndex < 0) return undefined
+  for (let index = 0; index < draftIndex; index += 1) {
+    const earlier = state.tasks[index]
+    if (earlier.sessionId !== draft.sessionId || earlier.kind !== 'manual') continue
+    if (earlier.archived === true || earlier.parked === true) continue
+    if (earlier.status === 'completed' || earlier.status === 'cancelled') continue
+    if (earlier.autoDraft === true) {
+      if (
+        isUnclaimedAutoDraft(earlier, earlier.sessionId || '') ||
+        isPendingReplyDraft(earlier) ||
+        isQueuedReplyDraft(earlier)
+      ) return earlier
+      continue
+    }
+    if (needsContinuation(earlier) || isPlanlessManualTask(earlier)) return earlier
+  }
+  return undefined
+}
+
+function activateQueuedReplyDraft(task) {
+  if (!isQueuedReplyDraft(task)) return false
+  if (hasEarlierUnfinishedManualWork(task) !== undefined) return false
+  if (hasRunningStepInSession(task.sessionId, task.id)) return false
+  task.replyQueued = false
+  task.replyPending = true
+  task.replyDeliveryArmed = false
+  task.status = 'in_progress'
+  task.updatedAt = nowMs()
+  return true
+}
+
+// Returns an error reason when a draft may no longer take the direct-answer
+// fast path. The same gate is used by triage_draft and by the guidance injected
+// into the model's context, so prose and runtime enforcement cannot disagree.
+function directAnswerGateReason(task) {
+  if (task === null || task === undefined) return ''
+  const used = Math.max(0, Math.floor(Number(task.intakeToolCalls) || 0))
+  if (task.directAnswerRevoked === true) {
+    return `the direct-answer classification was revoked after ${used} non-task tool call(s) because the draft kept using tools instead of delivering its answer`
+  }
+  if (used > DIRECT_ANSWER_MAX_INTAKE_TOOLS) {
+    return `the draft already used ${used} non-task tool calls, exceeding the simple direct-answer budget of ${DIRECT_ANSWER_MAX_INTAKE_TOOLS}`
+  }
+  const request = typeof task.requestText === 'string' && task.requestText.trim() !== ''
+    ? task.requestText
+    : typeof task.title === 'string' ? task.title : ''
+  if (FORMAL_WORK_PATTERNS.some((pattern) => pattern.test(request))) {
+    return 'the original request explicitly asks for analysis, research, comparison, or a report deliverable, which is formal multi-step work rather than one simple atomic question'
+  }
+  return ''
 }
 
 function ensureAutoDraftTask(sessionId, text, sourceKind, messageId = '') {
@@ -2689,28 +3037,41 @@ function ensureAutoDraftTask(sessionId, text, sourceKind, messageId = '') {
   // Schedule framing is handled by ensureScheduledTasks. It must never also
   // leave a second, manual-looking draft beside the persistent scheduled task.
   if (parseScheduledReminders(text, sourceKind).length > 0) return null
-  const plainText = String(text === null || text === undefined ? '' : text).trim()
+  const requestText = normalizeRequestText(text)
+  const plainText = requestText.trim()
   if (plainText === '' && sourceKind === 'retry') return null
   return withStateTransaction(() => {
     const now = nowMs()
-    const existing = state.tasks.find(
-      (task) => task.sessionId === sessionId && isUnclaimedAutoDraft(task, sessionId),
-    )
-    if (existing !== undefined) {
-      // At most one unclaimed placeholder exists per session. A retry or a
-      // follow-up arriving before the first explicit task call belongs to the
-      // same pending request card; keep its identity and any real title already
-      // shown, filling a generic title once actual text arrives.
-      if (existing.title === AUTO_DRAFT_FALLBACK_TITLE && plainText !== '') {
-        existing.title = autoDraftTitleFromText(plainText)
+    // Delivery-level idempotency: the same message may be replayed (including
+    // after it was adopted or triaged), but it must never allocate a second
+    // intake record. Archived records stay in state for exactly this lookup.
+    if (messageId !== '') {
+      const alreadySeen = state.tasks.find(
+        (task) => task.sessionId === sessionId &&
+          (task.requestMessageId === messageId ||
+            (task.autoDraft === true && task.autoDraftMessageId === messageId)),
+      )
+      if (alreadySeen !== undefined) {
+        alreadySeen.updatedAt = now
+        touchTask(sessionId, alreadySeen)
+        saveState()
+        return alreadySeen
       }
-      if (messageId !== '' && existing.autoDraftMessageId !== messageId) {
-        existing.autoDraftMessageId = messageId
+    }
+    // A redelivery without its original id (legacy retry shape) reuses only the
+    // latest still-open draft. A normal new user message never overwrites an
+    // earlier draft: concurrent messages become independent intake cards.
+    if (sourceKind === 'retry') {
+      const retryDraft = [...state.tasks].reverse().find(
+        (task) => task.sessionId === sessionId && isUnclaimedAutoDraft(task, sessionId),
+      )
+      if (retryDraft !== undefined) {
+        if (messageId !== '' && retryDraft.autoDraftMessageId !== messageId) retryDraft.autoDraftMessageId = messageId
+        retryDraft.updatedAt = now
+        touchTask(sessionId, retryDraft)
+        saveState()
+        return retryDraft
       }
-      existing.updatedAt = now
-      touchTask(sessionId, existing)
-      saveState()
-      return existing
     }
     // Respect the single-holder invariant: if another task still owns the
     // current step, the new request's card waits in the queue as pending and is
@@ -2737,8 +3098,22 @@ function ensureAutoDraftTask(sessionId, text, sourceKind, messageId = '') {
       nextAction: '',
       planChange: '',
       callsSinceCheck: 0,
+      requestText,
+      requestMessageId: messageId,
+      requestSourceKind: sourceKind,
+      triageOutcome: '',
+      triageTargetId: '',
+      triageNote: '',
+      triageAt: null,
+      archived: false,
       autoDraft: true,
       autoDraftMessageId: messageId,
+      replyPending: false,
+      replyQueued: false,
+      replyDeliveryArmed: false,
+      replyDeliveredAt: null,
+      intakeToolCalls: 0,
+      directAnswerRevoked: false,
       requestKeys: {},
       subtasks: [],
       createdAt: now,
@@ -2748,6 +3123,57 @@ function ensureAutoDraftTask(sessionId, text, sourceKind, messageId = '') {
     touchTask(sessionId, created)
     saveState()
     return created
+  })
+}
+
+function isVisibleFinalAssistantMessage(message) {
+  if (message === null || typeof message !== 'object') return false
+  if (typeof message.role === 'string' && message.role !== 'assistant') return false
+  if (messageText(message).trim() === '') return false
+  const content = message.content
+  if (!Array.isArray(content)) return true
+  // A progress preamble emitted alongside a tool call is not the answer. Wait
+  // for an assistant message that actually contains visible text and no tool
+  // invocation, then the direct-answer obligation is fulfilled.
+  return !content.some(
+    (part) =>
+      part !== null &&
+      typeof part === 'object' &&
+      (part.type === 'tool-call' ||
+        part.type === 'tool_call' ||
+        part.type === 'tool_use' ||
+        part.type === 'function_call'),
+  )
+}
+
+function finalizeDeliveredReplies(sessionId, message) {
+  if (!isVisibleFinalAssistantMessage(message)) return false
+  return withStateTransaction(() => {
+    const draft = state.tasks.find(
+      (task) => task.sessionId === sessionId && isPendingReplyDraft(task) && task.replyDeliveryArmed === true,
+    )
+    if (draft === undefined) return false
+    const at = nowMs()
+    draft.replyPending = false
+    draft.replyQueued = false
+    draft.replyDeliveryArmed = false
+    draft.replyDeliveredAt = at
+    // Keep a delivered direct answer in the same list as a completed record.
+    // Archiving it here was the bug that erased a first/only Q&A request the
+    // moment it was answered. Hidden audit rows are still used for merged,
+    // duplicate, and dismissed drafts below.
+    draft.archived = false
+    draft.autoDraft = false
+    draft.autoDraftMessageId = ''
+    draft.status = 'completed'
+    draft.reviewRequired = false
+    draft.nextAction = ''
+    draft.updatedAt = at
+    // Releasing this reply advances to the next item in displayed order: at
+    // most one queued direct answer becomes 待答复, or an actual plan resumes.
+    promoteQueuedTasks()
+    saveState()
+    return true
   })
 }
 
@@ -2772,7 +3198,7 @@ function snapshotLocked(sessionId = '', options = {}) {
   // HTTP caller; the tool channel always supplies exec.agent.id.
   const tasks = sessionId === ''
     ? []
-    : state.tasks.filter((task) => task.sessionId === sessionId)
+    : state.tasks.filter((task) => task.sessionId === sessionId && task.archived !== true)
   const withCurrent = tasks.map((task) => {
     const next = {
       ...task,
@@ -2806,9 +3232,9 @@ function fail(message, sessionId = '') {
   return { ...snapshot(sessionId), ok: false, message }
 }
 
-function applyAction(action, raw) {
+function applyAction(action, raw, options = {}) {
   try {
-    return withStateTransaction(() => applyActionLocked(action, raw))
+    return withStateTransaction(() => applyActionLocked(action, raw, options))
   } catch (error) {
     // A lock/path failure happens before the transaction body can run, so no
     // mutation took place. Return the normal structured failure shape; fail()
@@ -2819,8 +3245,9 @@ function applyAction(action, raw) {
   }
 }
 
-function applyActionLocked(action, raw) {
+function applyActionLocked(action, raw, options = {}) {
   const payload = raw !== null && typeof raw === 'object' ? raw : {}
+  const source = options.source === 'tool' ? 'tool' : 'http'
   const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : ''
   // Session isolation: every mutating action must name the session that owns the
   // data. An empty id would skip the ownership check below and let one caller
@@ -2830,8 +3257,21 @@ function applyActionLocked(action, raw) {
   if (sessionId === '' && action !== 'list') {
     return fail('Task popup requires a non-empty sessionId for this action.', '')
   }
-        if (loadError !== '' && recoveredFrom === '' && action !== 'list') {
+  if (loadError !== '' && recoveredFrom === '' && action !== 'list') {
     return fail(`Task data is unavailable; refusing to overwrite ${dataFile}. ${loadError}`, sessionId)
+  }
+  if (source === 'tool' && action !== 'list') {
+    const pendingReply = state.tasks.find(
+      (item) => item.sessionId === sessionId && isPendingReplyDraft(item),
+    )
+    if (pendingReply !== undefined) {
+      return fail(
+        `A direct answer for request "${clipText(pendingReply.requestText || pendingReply.title, 120)}" ` +
+          `is still pending delivery (${pendingReply.id}). Deliver the complete answer now in a normal ` +
+          'assistant text message before calling any other task_window action; only list is available meanwhile.',
+        sessionId,
+      )
+    }
   }
   const snap = () => snapshot(sessionId)
   // Every action mutates `state` in place before saving, so a failed save must
@@ -2857,17 +3297,37 @@ function applyActionLocked(action, raw) {
       'check',
       'request_confirmation',
       'set_status',
+      'triage_draft',
       'delete',
     ])
     if (taskScoped.has(action)) task = activeTaskForSession(sessionId)
   }
   if (task !== undefined) {
+    if (source === 'tool' && action !== 'list' && isQueuedReplyDraft(task)) {
+      return fail(
+        `The direct answer for request "${clipText(task.requestText || task.title, 120)}" ` +
+          `is queued as 排队待答 (${task.id}) behind earlier unfinished manual work. ` +
+          'Do not modify, adopt, merge, complete, or answer it before its turn; continue the earlier holder in list order. ' +
+          'Only list may inspect it until preceding manual work finishes.',
+        sessionId,
+      )
+    }
     // Any explicit task-scoped mutation authors real content: it consumes the
     // provisional auto-draft marker so a later `create` cannot mistake this
     // already-authored task for an empty placeholder and overwrite it.
     if (AUTO_DRAFT_CLAIM_ACTIONS.has(action) && task.autoDraft === true) {
+      const claimAt = nowMs()
+      const draftMessageId = task.autoDraftMessageId || task.requestMessageId || ''
+      if (!task.requestMessageId) task.requestMessageId = draftMessageId
       task.autoDraft = false
       task.autoDraftMessageId = ''
+      task.replyPending = false
+      task.replyQueued = false
+      task.replyDeliveryArmed = false
+      task.triageOutcome = 'claimed'
+      task.triageTargetId = task.id
+      task.triageAt = claimAt
+      task.updatedAt = claimAt
     }
     touchTask(sessionId, task)
     resetSelfCheckCount(task)
@@ -2909,7 +3369,7 @@ function applyActionLocked(action, raw) {
       }
 
       case 'create': {
-        const title = typeof payload.title === 'string' ? payload.title.trim() : ''
+        const title = stripDerivedRootOrdinal(payload.title)
         if (title === '') throw new Error('A task title is required.')
         // A create whose response was lost must be replayable without creating a
         // second task. The key lives on the session (not on the task, which does
@@ -3036,22 +3496,22 @@ function applyActionLocked(action, raw) {
           }
         }
         const createdAt = nowMs()
-        // A genuine user message already opened a visible draft card. Claim
-        // that card instead of appending a duplicate: an explicit taskId from
-        // the model wins; otherwise prefer the draft holding the current step,
-        // then the newest queued draft. Tasks of other sessions are never
-        // candidates, and an unknown/non-draft taskId falls back to normal
-        // create behaviour for backwards compatibility.
+        // Only an explicit taskId adopts a genuine user-message draft. The UI
+        // "new task" form sends requestId but NO taskId: creating a user-authored
+        // task must never guess that the only unclassified draft is its target.
+        // Doing so rewrote real questions into unrelated manual tasks and hid
+        // their pending answers. An omitted/unknown taskId always creates an
+        // independent task; tasks of other sessions are never candidates.
         const requestedDraftId = typeof payload.taskId === 'string' ? payload.taskId.trim() : ''
-        const draftCandidates = state.tasks.filter(
-          (candidate) => candidate.sessionId === sessionId && isUnclaimedAutoDraft(candidate, sessionId),
-        )
         const adoptedDraft =
           requestedDraftId !== ''
-            ? draftCandidates.find((candidate) => candidate.id === requestedDraftId) || null
-            : draftCandidates.find((candidate) => candidate.status === 'in_progress') ||
-              draftCandidates[draftCandidates.length - 1] ||
-              null
+            ? state.tasks.find(
+                (candidate) =>
+                  candidate.id === requestedDraftId &&
+                  candidate.sessionId === sessionId &&
+                  isUnclaimedAutoDraft(candidate, sessionId),
+              ) || null
+            : null
         const adoptedIndex = adoptedDraft === null ? -1 : state.tasks.indexOf(adoptedDraft)
         const adoptedId = adoptedDraft === null ? '' : adoptedDraft.id
         // The SAME canonical payload the replay check signs, so a retry of a
@@ -3107,8 +3567,22 @@ function applyActionLocked(action, raw) {
           lastSelfCheckAt: null,
           nextAction: '',
           planChange: '',
+          requestText: adoptedDraft !== null ? adoptedDraft.requestText : '',
+          requestMessageId: adoptedDraft !== null
+            ? adoptedDraft.requestMessageId || adoptedDraft.autoDraftMessageId || ''
+            : '',
+          requestSourceKind: adoptedDraft !== null ? adoptedDraft.requestSourceKind : '',
+          triageOutcome: adoptedDraft !== null ? 'created' : '',
+          triageTargetId: adoptedDraft !== null ? adoptedDraft.id : '',
+          triageNote: '',
+          triageAt: adoptedDraft !== null ? createdAt : null,
+          archived: false,
           autoDraft: false,
           autoDraftMessageId: '',
+          // Keep the intake audit trail when a draft is promoted to a real
+          // plan; these fields no longer gate anything once autoDraft is false.
+          intakeToolCalls: adoptedDraft !== null ? Math.max(0, Number(adoptedDraft.intakeToolCalls) || 0) : 0,
+          directAnswerRevoked: adoptedDraft !== null && adoptedDraft.directAnswerRevoked === true,
           callsSinceCheck: 0,
           subtasks,
           createdAt: adoptedDraft === null ? createdAt : adoptedDraft.createdAt,
@@ -3153,6 +3627,10 @@ function applyActionLocked(action, raw) {
             at: nowMs(),
           })
         }
+        const openDraftsLeft =
+          adoptedDraft === null
+            ? state.tasks.filter((candidate) => candidate.sessionId === sessionId && isUnclaimedAutoDraft(candidate, sessionId)).length
+            : 0
         // saveState throws on failure; applyAction then rolls the push back.
         saveState()
         const missingDoneWhen = subtasks.filter((sub) => sub.doneWhen === '').length
@@ -3165,6 +3643,9 @@ function applyActionLocked(action, raw) {
           createdTaskId: next.id,
           message:
             `Created task "${next.title}".` +
+            (openDraftsLeft > 0
+              ? ` This is an independent task; ${openDraftsLeft} unclassified message draft(s) were left untouched. Classify each separately, or adopt one explicitly with create(taskId).`
+              : '') +
             (missingDoneWhen > 0
               ? ` ${missingDoneWhen} subtask(s) have no doneWhen; add acceptance criteria so completion is checkable.`
               : '') +
@@ -3176,7 +3657,7 @@ function applyActionLocked(action, raw) {
         const target = requireTask()
         let changed = false
         if (payload.title !== undefined) {
-          const title = typeof payload.title === 'string' ? payload.title.trim() : ''
+          const title = stripDerivedRootOrdinal(payload.title)
           if (title === '') throw new Error('A task title cannot be empty.')
           target.title = title
           changed = true
@@ -3546,6 +4027,15 @@ function applyActionLocked(action, raw) {
         if (nextDone && evidence === '') {
           throw new Error('Completing a subtask requires evidence; call check with status "completed" and evidence.')
         }
+        if (nextDone && target.sessionId) {
+          const holder = sessionStepHolder(target.sessionId, target.id)
+          if (holder !== undefined) {
+            throw new Error(
+              `Cannot complete subtask "${sub.title}": "${holder.title}" still holds this session's current step. ` +
+                'Keep this task queued and finish the current holder first.',
+            )
+          }
+        }
         sub.status = nextDone ? 'completed' : 'pending'
         sub.done = nextDone
         sub.evidence = nextDone ? evidence : ''
@@ -3581,6 +4071,16 @@ function applyActionLocked(action, raw) {
         const evidence = typeof payload.evidence === 'string' ? payload.evidence.trim() : ''
         if (status === 'completed' && evidence === '') {
           throw new Error('Completing a subtask requires evidence; call check with status "completed" and evidence.')
+        }
+        if (status === 'completed' && target.sessionId) {
+          const holder = sessionStepHolder(target.sessionId, target.id)
+          if (holder !== undefined) {
+            return fail(
+              `Cannot complete subtask "${sub.title}": "${holder.title}" still holds this session's current step. ` +
+                'Keep this task queued and finish the current holder first.',
+              sessionId,
+            )
+          }
         }
         // Starting a queued task by hand must obey the same single-holder rule as
         // every other start path. Setting the field directly let two tasks hold
@@ -3666,6 +4166,15 @@ function applyActionLocked(action, raw) {
         const evidence = typeof payload.evidence === 'string' ? payload.evidence.trim() : ''
         if (status === 'completed' && evidence === '') {
           throw new Error('A completed self-check requires evidence describing what was achieved.')
+        }
+        if (status === 'completed' && target.sessionId) {
+          const holder = sessionStepHolder(target.sessionId, target.id)
+          if (holder !== undefined) {
+            throw new Error(
+              `Cannot check subtask "${sub.title}" as completed: "${holder.title}" still holds this session's current step. ` +
+                'Keep this task queued and finish the current holder first.',
+            )
+          }
         }
         const nextAction = typeof payload.nextAction === 'string' ? payload.nextAction.trim() : ''
         const planChange = typeof payload.planChange === 'string' ? payload.planChange.trim() : ''
@@ -3886,6 +4395,13 @@ function applyActionLocked(action, raw) {
 
       case 'delete': {
         const target = requireTask()
+        if (source === 'tool' && target.autoDraft === true && target.archived !== true) {
+          throw new Error(
+            'An unclassified user request draft cannot be deleted with the task tool. ' +
+              'Read its original text and classify it with triage_draft ' +
+              '(merged, duplicate, answered, or dismissed), or adopt it with create(taskId).',
+          )
+        }
         state.tasks = state.tasks.filter((item) => item.id !== target.id)
         // Deleting a task must not forget what created it: a retried create with
         // the same key would otherwise build the task the user just removed.
@@ -3898,11 +4414,177 @@ function applyActionLocked(action, raw) {
         return { ...snap(), message: `Deleted task "${target.title}".` }
       }
 
+      case 'triage_draft': {
+        const draft = requireTask()
+        if (draft.autoDraft !== true || draft.archived === true) {
+          throw new Error('triage_draft only accepts an unclassified user request draft.')
+        }
+        const outcomes = ['merged', 'duplicate', 'answered', 'dismissed']
+        const outcome = typeof payload.outcome === 'string' ? payload.outcome.trim() : ''
+        if (!outcomes.includes(outcome)) {
+          throw new Error('outcome must be one of: merged, duplicate, answered, dismissed.')
+        }
+        const targetTaskId = typeof payload.targetTaskId === 'string' ? payload.targetTaskId.trim() : ''
+        let targetTask = null
+        if (outcome === 'merged' || outcome === 'duplicate') {
+          if (targetTaskId === '') {
+            throw new Error(`triage_draft outcome "${outcome}" requires targetTaskId of an existing task in this session.`)
+          }
+          targetTask = findTask(targetTaskId)
+          if (
+            targetTask === undefined ||
+            targetTask.sessionId !== sessionId ||
+            targetTask.id === draft.id ||
+            targetTask.archived === true ||
+            targetTask.autoDraft === true
+          ) {
+            throw new Error('targetTaskId must name another existing, non-draft task in this session.')
+          }
+        } else if (targetTaskId !== '') {
+          throw new Error(`triage_draft outcome "${outcome}" does not accept targetTaskId.`)
+        }
+        const at = nowMs()
+        const note = typeof payload.note === 'string' ? payload.note.trim() : ''
+        const originalRequest = draft.requestText || draft.title
+        if (outcome === 'answered') {
+          const gate = directAnswerGateReason(draft)
+          if (gate !== '') {
+            throw new Error(
+              `Cannot triage_draft as "answered": ${gate}. ` +
+                'A direct answer is only the fast path for one atomic, simple question that needs no more than ' +
+                `${DIRECT_ANSWER_MAX_INTAKE_TOOLS} lightweight tool calls. Research, multi-source comparison, ` +
+                'current-progress analyses, reports, and other multi-step work must be decomposed as a formal task: ' +
+                `call task_window {"action":"create","taskId":"${draft.id}","title":"<request title>",` +
+                '"subtasks":[<3–7 concrete subtasks with doneWhen>]} and execute them in order. Do not shortcut this ' +
+                'request with a long direct answer.',
+            )
+          }
+          // Register the reply without letting a later Q&A overtake older
+          // unfinished manual work. Only the front item becomes `待答复` and
+          // blocks other tools; later direct answers stay `排队待答` and are
+          // armed for delivery only by the runtime's dedicated turn-stopping
+          // handoff after preceding work (and its closing prose) has finished.
+          const earlierWork = hasEarlierUnfinishedManualWork(draft)
+          const queuedBehindEarlierWork =
+            earlierWork !== undefined || hasRunningStepInSession(sessionId, draft.id)
+          draft.replyPending = !queuedBehindEarlierWork
+          draft.replyQueued = queuedBehindEarlierWork
+          draft.replyDeliveryArmed = !queuedBehindEarlierWork
+          draft.status = queuedBehindEarlierWork ? 'pending' : 'in_progress'
+          draft.replyDeliveredAt = null
+          draft.triageOutcome = 'answered'
+          draft.triageTargetId = ''
+          draft.triageNote = note
+          draft.triageAt = at
+          draft.updatedAt = at
+          saveState()
+          return {
+            ...snap(),
+            triage: {
+              draftId: draft.id,
+              outcome,
+              targetTaskId: '',
+              pending: true,
+              queued: queuedBehindEarlierWork,
+              appendedSubtaskId: '',
+            },
+            message: queuedBehindEarlierWork
+              ? `Direct answer queued (排队待答) for request draft "${draft.title}". ` +
+                `Earlier unfinished work ("${clipText((earlierWork || state.tasks.find((item) => item.sessionId === sessionId && item.id !== draft.id && taskHoldsStep(item)))?.title || 'current holder', 100)}") ` +
+                'comes first. Do not answer this request now and do not modify its queued card; continue the earlier holder. ' +
+                'The runtime hands this draft to a fresh AUTO-CONTINUE step as 待答复 and arms its delivery only after preceding work has fully finished; another task\'s completion text or attached tool prose never counts as this answer.'
+              : `Direct answer registered for request draft "${draft.title}". The request is now 待答复 and still pending a user-visible reply. ` +
+                'Deliver the complete answer NOW in a normal assistant message; do not run more non-task tools (using one revokes this direct-answer classification). Only list is allowed until that reply is delivered; ' +
+                'delivery closes the draft into a visible completed answer record and advances to the next queued item.',
+          }
+        }
+        let appendedSubtask = null
+        if (outcome === 'merged') {
+          if (targetTask.subtasks.length >= MAX_SUBTASKS) {
+            throw new Error(`A task can hold at most ${MAX_SUBTASKS} subtasks; cannot merge another request into "${targetTask.title}".`)
+          }
+          const requestMessageId = draft.requestMessageId || draft.autoDraftMessageId || ''
+          appendedSubtask = {
+            id: newId('sub'),
+            title: `补充请求：${clipText(originalRequest, 120)}`,
+            doneWhen: `完成并交付合并请求：${clipText(originalRequest, 300)}`,
+            status: 'pending',
+            done: false,
+            evidence: '',
+            autoFinalized: false,
+            updatedAt: at,
+            sourceDraftId: draft.id,
+          }
+          if (requestMessageId !== '') appendedSubtask.sourceRequestMessageId = requestMessageId
+          targetTask.subtasks.push(appendedSubtask)
+          targetTask.confirmation = null
+          markSelfCheck(targetTask, { planChange: 'merged user request' })
+          const holder = sessionStepHolder(targetTask.sessionId, targetTask.id)
+          const queuedBehindOtherWork = holder !== undefined && activeSubtask(targetTask) === undefined
+          if (
+            !queuedBehindOtherWork &&
+            (targetTask.status === 'pending' ||
+              targetTask.status === 'needs_review' ||
+              targetTask.status === 'completed')
+          ) {
+            targetTask.status = 'in_progress'
+          }
+          applyDerivedStatus(targetTask)
+          ensureActiveSubtask(targetTask)
+          if (queuedBehindOtherWork) targetTask.status = 'pending'
+          targetTask.updatedAt = at
+        }
+        draft.archived = true
+        draft.autoDraft = false
+        draft.autoDraftMessageId = ''
+        draft.replyPending = false
+        draft.replyQueued = false
+        draft.replyDeliveryArmed = false
+        draft.replyDeliveredAt = null
+        draft.triageOutcome = outcome
+        draft.triageTargetId = targetTask === null ? '' : targetTask.id
+        draft.triageNote = note
+        draft.triageAt = at
+        draft.status = 'completed'
+        draft.reviewRequired = false
+        draft.nextAction = ''
+        draft.updatedAt = at
+        saveState()
+        return {
+          ...snap(),
+          triage: {
+            draftId: draft.id,
+            outcome,
+            targetTaskId: draft.triageTargetId,
+            pending: false,
+            queued: false,
+            appendedSubtaskId: appendedSubtask === null ? '' : appendedSubtask.id,
+          },
+          message:
+            (appendedSubtask === null
+              ? `Archived request draft "${draft.title}" as ${outcome}. `
+              : `Archived request draft "${draft.title}" as merged and appended "${appendedSubtask.title}" to "${targetTask.title}". `) +
+            'Continue the current holder, or process the next pending request draft in list order.',
+        }
+      }
+
       case 'clear_all': {
         // The user asked for one control that empties the window. It is scoped to
         // the session the click came from, so clearing one conversation never
         // reaches into another one's plan.
         if (sessionId === '') return fail('clear_all needs a sessionId.', sessionId)
+        if (source === 'tool') {
+          const pendingDrafts = state.tasks.filter(
+            (task) => task.sessionId === sessionId && task.autoDraft === true && task.archived !== true,
+          )
+          if (pendingDrafts.length > 0) {
+            return fail(
+              'Cannot clear tasks while unclassified user request drafts remain. ' +
+                'Classify each draft with triage_draft (or adopt it with create) instead of deleting the requests.',
+              sessionId,
+            )
+          }
+        }
         const removed = state.tasks.filter((task) => task.sessionId === sessionId)
         if (removed.length === 0) {
           return { ...snap(), message: 'This session has no tasks to clear.' }
@@ -4074,7 +4756,11 @@ function applyActionLocked(action, raw) {
       }
 
       default:
-        return fail(`Unknown action "${String(action)}".`, sessionId)
+        return fail(
+          `Unknown action "${String(action)}". Valid actions: ${TOOL_ACTION_NAMES.join(', ')}. ` +
+            'Never invent action names; classify an unclassified draft with triage_draft or adopt it with create.',
+          sessionId,
+        )
     }
   } catch (error) {
     restore()
@@ -4193,7 +4879,7 @@ async function handleActionRoute(req, res) {
       writeJson(res, 400, { ok: false, message: 'Request body is not valid JSON.' })
       return
     }
-    const result = applyAction(body?.action, body)
+    const result = applyAction(body?.action, body, { source: 'http' })
     writeJson(res, result.ok ? 200 : 400, result)
   } catch (error) {
     writeJson(res, 400, { ok: false, message: error instanceof Error ? error.message : String(error) })
@@ -4205,32 +4891,53 @@ async function handleActionRoute(req, res) {
 const NOTICE_POLICY_SENTENCE =
   'The self-state notice is injected on demand, not after every result: when the observable state changed, when the self-check just became overdue, and periodically at the interval currently configured by the user (six tiers: low / medium / normal with an editable interval / high / off / always). A saved popup preference overrides the Config default, so do not assume a fixed cadence from this prompt; the notice itself reports the live interval.'
 
+const TOOL_ACTION_NAMES = [
+  'list',
+  'create',
+  'update_task',
+  'add_subtask',
+  'remove_subtask',
+  'toggle_subtask',
+  'set_subtask_status',
+  'check',
+  'edit_subtask',
+  'request_confirmation',
+  'set_status',
+  'triage_draft',
+  'delete',
+  'clear_all',
+  'seed_demo',
+  'set_notice_frequency',
+]
+
 const TOOL_DESCRIPTION = [
-  'Read and edit the task list shown above the composer. Manual tasks are per-turn, but pending confirmation/review tasks persist until consumed; scheduled tasks persist until their next occurrence.',
-  'Use action "list" first. A genuine user message auto-opens a temporary inbox draft (`autoDraft: true`, zero subtasks). Do not automatically turn each message into a task and never ask the user to claim it: triage it yourself. If it continues, corrects, or discusses existing work, update the relevant existing task and delete the draft placeholder. If it is a separate actionable request, claim that draft with "create" and its taskId; if it needs no task tracking, delete the draft. Only create other tasks for genuinely separate work; each subtask should include a concrete doneWhen acceptance criterion. When subtasks exist, create starts the first one in_progress automatically.',
-  NOTICE_POLICY_SENTENCE + ' Read it: it names the current subtask, doneWhen, evidence, last self-check, and whether the self-check is overdue.',
-  'Work on one subtask at a time. When its doneWhen is met, call "check" with status "completed" and concrete evidence before starting the next subtask. "set_subtask_status" and "toggle_subtask" also require evidence for completion.',
-  'Use "check" with status "in_progress" to record a checkpoint while still working; nextAction and planChange are recorded, and planChange increments planRevision.',
-  'Add, edit, or remove subtasks immediately when the plan changes; edit_subtask revises a title, doneWhen, or evidence in place. Never batch completions at the end of the turn or mark a subtask complete without evidence.',
-  'Scheduled runs use a persistent task that stays visible after the turn for review; the next occurrence resets it, archives the previous run, and carries auto-finalized items into a review subtask. Manual tasks with a pending confirmation or review also survive until consumed.',
-  'At normal turn end an unchecked active subtask is auto-finalized but the task becomes needs_review, not completed. On error, abort, or interruption nothing is cancelled: the plan and its current step are kept for the next turn. Only an explicit cancel ends a task. Set status completed is refused while reviewRequired is true.',
-  'If taskId is omitted, task-scoped actions target the runnable task of this session in list order (earliest created first), preferring the task that holds the current step; still pass taskId explicitly when available. A task can hold at most 100 subtasks.',
-  'Call "request_confirmation" to ask the user to confirm a task; the answered task is retained across the next turn, so call "list" to read task.confirmation.',
-  'Do not answer a confirmation yourself: that decision belongs to the user.',
+  "Read and edit the task list shown above the composer. Manual tasks are session-owned and persist while unfinished, awaiting confirmation, or awaiting review; scheduled tasks persist until their next occurrence.",
+  "ACTION ROUTING (runtime-enforced): every real request first becomes one unclassified intake draft. The \"answered\" direct-answer path is ONLY for ONE simple, atomic question/quick lookup, not for substantive analysis. If a request asks for latest developments or research, multi-source/cross-entity comparison, comprehensive analysis, a report or deliverable, actionable recommendations, or otherwise needs several steps or more than 2 non-task tool calls, it is formal work: call action \"create\" with taskId=draft.id and 3-7 concrete, separately checkable subtasks with real doneWhen BEFORE doing research or fetching sources. Then execute those subtasks in order and record evidence via check. The runtime counts top-level non-task tool calls made while the oldest active draft is unclassified: over 2 makes triage_draft outcome \"answered\" fail with guidance to create a plan. If a draft is already marked \"answered\", doing ANY other non-task tool call before delivering the answer revokes \"answered\", restores it as unclassified, and instructs you to create(taskId). A long report delivered as one answer does not satisfy a multi-step analysis request.",
+  "Use action \"list\" first. Every genuine user message opens its OWN unclassified intake draft (autoDraft: true, zero subtasks, shown as 待整理/整理中). Read each ORIGINAL REQUEST in list order and compare it with existing tasks before acting. triage_draft outcome \"merged\" requires targetTaskId of an existing non-draft task and atomically appends the original request as a new pending subtask there (a real plan update, not a promise); \"duplicate\" requires the original task targetTaskId and adds no work; \"dismissed\" closes greetings/out-of-scope chatter immediately with a note. Outcome \"answered\" is always two-phase and NEVER jumps the queue: if this draft is the earliest unfinished manual item it becomes 待答复 and only task_window list is allowed until you deliver the complete answer in a normal assistant text message; if older manual tasks are unfinished it becomes 排队待答 and cannot be answered or modified until its turn. Finishing another task's tool check does not hand a queued reply over: only the runtime's dedicated AUTO-CONTINUE step arms a queued reply as 待答复 in list order, and only visible prose in that armed reply closes it into a completed answer record so the request stays in history. For a genuinely new independent request, adopt the draft with action \"create\", taskId=draft.id, 3-7 concrete subtasks with real doneWhen. A create WITHOUT taskId always creates a separate manual task and never adopts a draft: UI-created tasks omit taskId, so silently claiming the only draft would overwrite real user questions. Never delete an unclassified draft with delete or clear_all; never start a later draft or update another task while an earlier direct answer is pending.",
+  "The self-state notice is injected on demand, not after every result: when the observable state changed, when the self-check just became overdue, and periodically at the interval currently configured by the user (six tiers: low / medium / normal with an editable interval / high / off / always). A saved popup preference overrides the Config default, so do not assume a fixed cadence from this prompt; the notice itself reports the live interval. Read it: it names the current subtask, doneWhen, evidence, last self-check, and whether the self-check is overdue.",
+  "Work on one subtask at a time. When its doneWhen is met, call \"check\" with status \"completed\" and concrete evidence before starting the next subtask. \"set_subtask_status\" and \"toggle_subtask\" also require evidence for completion, and cannot complete a queued task while another task holds the current step.",
+  "Use \"check\" with status \"in_progress\" to record a checkpoint while still working; nextAction and planChange are recorded, and planChange increments planRevision.",
+  "Add, edit, or remove subtasks immediately when the plan changes; edit_subtask revises a title, doneWhen, or evidence in place. Never batch completions at the end of the turn or mark a subtask complete without evidence.",
+  "Scheduled runs use a persistent task that stays visible after the turn for review; the next occurrence resets it, archives the previous run, and carries auto-finalized items into a review subtask. Manual tasks with a pending confirmation or review also survive until consumed.",
+  "At normal turn end an unchecked active subtask is auto-finalized but the task becomes needs_review, not completed. Unclassified request drafts are never cancelled by turn end; auto-continue steers you to triage them. On error, abort, or interruption nothing is cancelled: the plan and its current step are kept for the next turn. Only an explicit cancel ends a task. Set status completed is refused while reviewRequired is true.",
+  "If taskId is omitted, task-scoped actions target the runnable task of this session in list order (earliest created first), preferring the task that holds the current step; still pass taskId explicitly when available. A task can hold at most 100 subtasks.",
+  "Call \"request_confirmation\" to ask the user to confirm a task; the answered task is retained across the next turn, so call \"list\" to read task.confirmation.",
+  "Do not answer a confirmation yourself: that decision belongs to the user.",
 ].join(' ')
 
 const TASK_PROMPT = [
-  '## Task popup protocol',
-  'The task list is your external self-state, not a final report. The user watches it while you work. Manual tasks are per-turn, but a pending confirmation or review task is retained until consumed; scheduled tasks persist for review until their next occurrence.',
-  'For every user request, start with `task_window` action "list". A genuine user message first opens a temporary inbox draft with `autoDraft: true`, zero subtasks, and a status shown as "待整理"/"Triaging". This is a placeholder for you to classify, NOT an obligation to add the message as a task, and the user never has to claim it manually. Read its content together with the existing tasks, then triage it immediately: (1) if it continues, corrects, adds detail to, or asks about existing work, update that existing task (edit, add/edit/remove subtasks, set status, check, etc.) and delete the draft placeholder with `delete` and its `taskId`; (2) if it is a separate actionable request, claim that draft with `create` and its `taskId` using 3–7 concrete subtasks and a real `doneWhen` each; `create` replaces it in place and preserves its id; (3) if it is ordinary conversation needing no task tracking, delete the draft. Never leave a copied/untouched draft behind or let several messages pile up as tasks. When no draft exists (already handled, or a scheduled/automation run), update an existing relevant task when appropriate or use `create` for new work; `create` starts the first subtask in_progress automatically.',
-  'Work on one subtask at a time. ' + NOTICE_POLICY_SENTENCE + ' When a notice arrives it shows the current subtask, its doneWhen, accumulated evidence, the last self-check, and whether the self-check is overdue; use it to know where you are.',
-  'When the doneWhen is met, call `task_window` action "check" with `status: "completed"` and concrete `evidence` before starting the next subtask. Completion without evidence is refused. If the subtask is still in progress and the state is stale, call "check" with `status: "in_progress"`, a short evidence note, and the next action; this resets the self-check counter.',
-  'When the plan changes, add, edit, or remove subtasks immediately; `edit_subtask` changes a title, doneWhen, or evidence without losing progress, and `planChange` on `check` records the revision. Never batch completions at the end of the turn. At normal turn end an unchecked active subtask is auto-finalized but the task becomes `needs_review`, not completed. On error, abort, or interruption nothing is cancelled: the plan and its current step are kept for the next turn. Only an explicit cancel ends a task.',
-  'Scheduled/automation runs arrive as either `[SCHEDULE REMINDER BATCH]` or the single `[SCHEDULE REMINDER]` framing. They use a persistent task whose title starts with "定时任务：" and which stays visible after the turn for review; the next occurrence resets it, archives the previous run, and carries auto-finalized items into a review subtask. Call `list`, add 3–7 subtasks with doneWhen immediately, and keep statuses current. If the notice says PLAN INCOMPLETE, add the missing plan items before doing more work.',
-  'If `taskId` is omitted, task-scoped actions target this session\'s runnable task in list order (earliest created first), preferring the one holding the current step; still pass `taskId` and `subtaskId` explicitly. A task with `reviewRequired` or status `needs_review` cannot be marked completed until each auto-finalized subtask is checked with evidence; `check` without a subtaskId reviews the first auto-finalized item.',
-  'When a task needs a user decision or confirmation, call `request_confirmation` for that task so the client popup is used instead of a plain-text question; do not ask the same question again in text. The popup offers suggested options and a custom answer; after the user answers, call `list` and follow `task.confirmation`.',
-  'Use `task_window` for task tracking even if `todo_write` is also available. Do not answer a confirmation yourself.',
-  'If an `AUTO-CONTINUE` reminder arrives, the turn was about to close while your plan still had pending subtasks. Do not restate the plan, do not ask whether to continue, and do not reply with a closing summary: finish the named current subtask, `check` it with evidence, and go on to the next one. The reminder stops after a few steps; if you cannot finish, say exactly what blocks you and what you need from the user.',
+  "## Task popup protocol",
+  "The task list is your external self-state, not a final report. The user watches it while you work. Manual tasks are session-owned and persist while unfinished, awaiting confirmation, or awaiting review; scheduled tasks persist for review until their next occurrence.",
+  "ACTION ROUTING — direct answer vs formal task (hard rule): an intake draft with autoDraft:true is not itself a plan or a completed answer. The answered fast path exists ONLY for ONE simple, atomic request/quick lookup that can be fully and reliably answered with at most 2 lightweight non-task tool calls (for example, one weather search plus one lookup) or zero tools for stable common knowledge. If the request asks for latest developments, current/latest progress, research, multi-source or cross-entity comparison, comprehensive analysis, a report, a structured review, actionable recommendations, or any multi-step deliverable, it is formal work and MUST be decomposed by action \"create\" with taskId=draft.id and 3–7 concrete, independently checkable subtasks/doneWhen BEFORE any research or fetching. Then work through them with check. Do not search multiple sources first and only then mark answered; do not package multi-step analysis into one long prose reply. The plugin counts non-task tool calls made under the unclassified draft: when more than 2 have already run, triage_draft outcome \"answered\" is refused and you must create(taskId) a formal plan. If you mark answered and then call ANY non-task tool before delivering the reply, the plugin immediately revokes the answered classification, returns the draft to 整理中, and tells you to create(taskId). At most one simple atomic reply may use the fast path; complex/synthesis requests always need visible subtasks and evidence.",
+  "For every user request, start with task_window action \"list\". Every genuine user message opens its OWN intake draft in that same list, with autoDraft: true, zero subtasks and status 待整理/整理中. Read every open draft in list order together with its ORIGINAL REQUEST and the existing tasks. Triage each draft in order: (1) if it continues, corrects, adds detail to, or is already covered by an existing task, call task_window action \"triage_draft\", taskId=draft.id, outcome \"merged\" and targetTaskId=that existing task id plus a short note; merged atomically appends the ORIGINAL REQUEST as a new pending subtask to the target, so inspect and refine the resulting plan rather than merely claiming the target was updated. Outcome \"duplicate\" only links to the original task and adds no work. (2) A direct answer is always two phases and must never jump the queue: first triage_draft outcome \"answered\" with a note. If this is the earliest unfinished manual item, it becomes 待答复 and every task_window action except list is blocked until you deliver the complete user-visible answer in a normal assistant text message. If older manual tasks are unfinished, it becomes 排队待答 and is NOT yet allowed to be answered or modified; continue those earlier tasks. Only the runtime's dedicated AUTO-CONTINUE handoff activates this reply as 待答复 and arms delivery when its turn arrives; another task's final prose or tool-attached text is never that queued reply's answer. Only delivered visible text from the armed reply counts as completion, and it stays as a visible completed answer record, including when it is the first or only request in the session. Never output an answer for a queued draft early, and do not just mark answered and continue searching or answer another question in the same pending step. Dismiss greetings/out-of-scope chatter with outcome \"dismissed\" and a note. (3) For genuinely new independent work adopt the draft with action \"create\", taskId=draft.id, 3-7 concrete subtasks with real doneWhen. Never overwrite one request draft with another, never let later drafts jump ahead of an earlier one, never physically delete an open draft, and never call create/update/check for another task while an earlier direct answer is pending. Process each message's visible answer in order; a reply that only contains a tool call or reasoning is not delivered. After closing/handling one draft, continue the remaining drafts or original holder in order. Use only exact action names from the enum and never invent aliases such as remove_task or delete_task.",
+  "Work on one subtask at a time. The self-state notice is injected on demand, not after every result: when the observable state changed, when the self-check just became overdue, and periodically at the interval currently configured by the user (six tiers: low / medium / normal with an editable interval / high / off / always). A saved popup preference overrides the Config default, so do not assume a fixed cadence from this prompt; the notice itself reports the live interval. When a notice arrives it shows the current subtask, its doneWhen, accumulated evidence, the last self-check, and whether the self-check is overdue; use it to know where you are.",
+  "When the doneWhen is met, call task_window action \"check\" with status: \"completed\" and concrete evidence before starting the next subtask. Completion without evidence is refused. If the subtask is still in progress and the state is stale, call \"check\" with status: \"in_progress\", a short evidence note, and the next action; this resets the self-check counter.",
+  "When the plan changes, add, edit, or remove subtasks immediately; edit_subtask changes a title, doneWhen, or evidence without losing progress, and planChange on check records the revision. Never batch completions at the end of the turn. At normal turn end an unchecked active subtask is auto-finalized but the task becomes needs_review, not completed. Open request drafts stay pending until triaged; an answered draft stays queued as 排队待答 behind older unfinished work, becomes 待答复 only when its turn reaches the front, and stays pending until its visible answer is actually delivered; then it remains visible as a completed answer record. On error, abort, or interruption nothing is cancelled: the plan and its current step are kept for the next turn. Only an explicit cancel ends a task.",
+  "Scheduled/automation runs arrive as either [SCHEDULE REMINDER BATCH] or the single [SCHEDULE REMINDER] framing. They use a persistent task whose title starts with \"定时任务：\" and which stays visible after the turn for review; the next occurrence resets it, archives the previous run, and carries auto-finalized items into a review subtask. Call list, add 3-7 subtasks with doneWhen immediately, and keep statuses current. If the notice says PLAN INCOMPLETE, add the missing plan items before doing more work.",
+  "If taskId is omitted, task-scoped actions target this session's runnable task in list order (earliest created first), preferring the one holding the current step; still pass taskId and subtaskId explicitly. A task with reviewRequired or status needs_review cannot be marked completed until each auto-finalized subtask is checked with evidence; check without a subtaskId reviews the first auto-finalized item.",
+  "When a task needs a user decision or confirmation, call request_confirmation for that task so the client popup is used instead of a plain-text question; do not ask the same question again in text. The popup offers suggested options and a custom answer; after the user answers, call list and follow task.confirmation.",
+  "Use task_window for task tracking even if todo_write is also available. Do not answer a confirmation yourself.",
+  "If an AUTO-CONTINUE reminder identifies a draft awaiting a direct reply (待答复), deliver that visible answer immediately without any other task_window call; after delivery handle the next draft or holder in list order. A 排队待答 draft is not yet awaiting delivery: never answer or modify it early; finish the earlier holder first. Otherwise classify the oldest open draft with triage_draft or create(taskId). Never merge by only announcing an update: successful merged triage already appends a pending subtask to the target; verify its title/doneWhen and perform it before completing. If an AUTO-CONTINUE reminder arrives for a plan, continue the named current subtask, check it with evidence, and go on to the next one; do not let queued tasks skip ahead. The reminder stops after a few steps; if blocked, say exactly what blocks you.",
 ].join('\n')
 
 // The popup numbers its rows from position (一、二、三… and 1.1, 1.2 …), so the
@@ -4280,13 +4987,45 @@ function renderToolValue(_args, value) {
       const subtasks = Array.isArray(task.subtasks) ? task.subtasks : []
       const done = subtasks.filter((sub) => sub.status === 'completed').length
       const progress = subtasks.length > 0 ? ` (${done}/${subtasks.length})` : ''
-      const mark = task.reviewRequired === true ? 'needs_review' : awaiting.has(task.id) ? 'awaiting' : task.status
+      const triageLabel =
+        task.autoDraft === true && (task.status === 'pending' || task.status === 'in_progress')
+          ? task.replyPending === true
+            ? '待答复'
+            : task.replyQueued === true
+              ? '排队待答'
+              : task.status === 'pending'
+                ? '待整理'
+                : '整理中'
+          : ''
+      const mark =
+        triageLabel !== ''
+          ? triageLabel
+          : task.reviewRequired === true
+            ? 'needs_review'
+            : awaiting.has(task.id)
+              ? 'awaiting'
+              : task.status
       const number = chineseOrdinal(taskIndex + 1)
       lines.push(
         `- [${mark}] ${number === '' ? '' : number + '、'}${task.title}${progress} id=${task.id}` +
           (task.reviewRequired === true ? ' reviewRequired' : '') +
           (task.autoDraft === true ? ' autoDraft' : ''),
       )
+      if (task.autoDraft === true && typeof task.requestText === 'string' && task.requestText !== '') {
+        const original = Array.from(task.requestText)
+        const full = original.length > 4000 ? original.slice(0, 3999).join('') + '…' : task.requestText
+        lines.push('  - ORIGINAL REQUEST: ' + full.replace(/\n/g, '\n    '))
+      }
+      if (
+        task.autoDraft === true &&
+        (task.archived !== true) &&
+        (task.replyPending === true || task.replyQueued === true || (Number(task.intakeToolCalls) || 0) > 0 || task.directAnswerRevoked === true)
+      ) {
+        lines.push(
+          `  - direct-answer scope: ${Number(task.intakeToolCalls) || 0}/${DIRECT_ANSWER_MAX_INTAKE_TOOLS} non-task tool call(s) used` +
+            (directAnswerGateReason(task) === '' ? '' : ' · FAST PATH BLOCKED; adopt with create(taskId) and subtasks'),
+        )
+      }
       subtasks.slice(0, 20).forEach((sub, subIndex) => {
         const subStatus = sub.status || (sub.done === true ? 'completed' : 'pending')
         lines.push(
@@ -4307,7 +5046,7 @@ function renderToolValue(_args, value) {
     if (drafts.length > 0) {
       lines.push(
         '',
-        `INBOX DRAFTS (${drafts.length}): provisional cards for new user messages, not confirmed tasks. Triage each now from its content and the existing list: update an existing task when it continues/corrects that work and delete the draft placeholder; claim with create(taskId=draft.id) only when it is genuinely separate new work; or delete the draft when no task tracking is needed. Never duplicate its text as a new task or ask the user to claim it.`,
+        `OPEN REQUEST DRAFTS (${drafts.length}): input records in the same task list, never a queue of new root tasks. Read each ORIGINAL REQUEST in list order against the existing tasks. Merge: triage_draft with outcome merged and targetTaskId of the existing non-draft task; it atomically appends the original request as a new pending subtask to that target. Duplicate: targetTaskId of the original task; dismissed: a note and no target. Direct answer is ONLY the fast path for one simple, atomic reply needing at most ${DIRECT_ANSWER_MAX_INTAKE_TOOLS} lightweight tool calls: triage_draft outcome answered with a note is only phase one — it becomes 待答复 only at the front of the visible list and then only list is allowed until you deliver a normal user-visible assistant answer; if older manual work is unfinished it instead waits as 排队待答, must not be answered or modified, and is promoted automatically in list order. Any other tool call after active 待答复 revokes the classification. Research, multi-source comparison, comprehensive analyses, current-progress reports, and other multi-step work are substantive tasks: call create with taskId=draft.id and 3–7 concrete subtasks BEFORE researching; an unclassified draft that already used more than ${DIRECT_ANSWER_MAX_INTAKE_TOOLS} non-task tool calls is refused by answered. Never delete an unclassified draft with delete or clear_all; process the oldest first and do not start a later draft while an earlier direct answer is still pending.`,
       )
     }
   }
@@ -4358,6 +5097,16 @@ export function apply(ctx, config = {}) {
             ensureAutoDraftTask(sessionId, text, sourceKind, messageId)
           } catch (error) {
             console.error('[task-window-popup] automatic task draft failed:', error)
+          }
+          return
+        }
+        if (type === 'assistant/message') {
+          const data = event && event.data
+          const message = data && data.message ? data.message : data
+          try {
+            finalizeDeliveredReplies(sessionId, message)
+          } catch (error) {
+            console.error('[task-window-popup] reply delivery reconciliation failed:', error)
           }
           return
         }
@@ -4471,9 +5220,76 @@ export function apply(ctx, config = {}) {
           }
           const sessionId = typeof exec.agent.id === 'string' ? exec.agent.id : ''
           if (sessionId === '') return downstream
-          const notice = withStateTransaction(() => {
+          const outcome = withStateTransaction(() => {
+            let draftNotice = null
+            const pendingReply = state.tasks.find(
+              (item) => item.sessionId === sessionId && isPendingReplyDraft(item),
+            )
+            if (pendingReply !== undefined) {
+              // Direct-answer classification is a two-phase obligation to stop
+              // researching and answer. Starting more tool work after declaring
+              // it answered is the loophole behind the long 6G report: revoke
+              // the fast-path classification and make the model decompose the
+              // work instead. The tool call itself already ran; this notice reaches
+              // the model immediately after its result.
+              pendingReply.intakeToolCalls = Math.min((Number(pendingReply.intakeToolCalls) || 0) + 1, 999)
+              pendingReply.replyPending = false
+              pendingReply.replyQueued = false
+              pendingReply.replyDeliveryArmed = false
+              pendingReply.replyDeliveredAt = null
+              pendingReply.triageOutcome = ''
+              pendingReply.triageTargetId = ''
+              pendingReply.triageNote = ''
+              pendingReply.triageAt = null
+              pendingReply.directAnswerRevoked = true
+              pendingReply.updatedAt = nowMs()
+              lastTouchedTask.set(sessionId, pendingReply.id)
+              saveState()
+              draftNotice = {
+                id: randomUUID(),
+                role: 'user',
+                content: [{
+                  type: 'text',
+                  text:
+                    '<system-reminder>\n' +
+                    `DIRECT_ANSWER_REVOKED: the draft "${pendingReply.title}" (${pendingReply.id}) was marked as a simple direct answer, but the assistant then called ${exec.name}. ` +
+                    `Research tool calls now total ${pendingReply.intakeToolCalls}. The answered classification has been revoked and the request is again unclassified (整理中); it cannot be answered or dismissed. ` +
+                    'This is multi-step research, not a simple atomic Q&A. Stop using research tools under the draft. ' +
+                    `Call task_window {"action":"create","taskId":"${pendingReply.id}","title":"<request title>","subtasks":[<3–7 concrete subtasks with doneWhen>]} now, then work through those subtasks with check. ` +
+                    'A direct answer is allowed only for one simple atomic reply needing no more than ' +
+                    `${DIRECT_ANSWER_MAX_INTAKE_TOOLS} lightweight tool calls, and no other tool may run after answered.\n` +
+                    '</system-reminder>',
+                }],
+                source: { kind: SELF_STATE_SOURCE_KIND, form: 'notice', summary: 'Direct-answer scope guard' },
+              }
+            } else {
+              const focus = activeTaskForSession(sessionId)
+              if (focus !== undefined && focus.autoDraft === true && isUnclaimedAutoDraft(focus, sessionId)) {
+                focus.intakeToolCalls = Math.min((Number(focus.intakeToolCalls) || 0) + 1, 999)
+                focus.updatedAt = nowMs()
+                saveState()
+                if (focus.intakeToolCalls > DIRECT_ANSWER_MAX_INTAKE_TOOLS) {
+                  draftNotice = {
+                    id: randomUUID(),
+                    role: 'user',
+                    content: [{
+                      type: 'text',
+                      text:
+                        '<system-reminder>\n' +
+                        `DIRECT_ANSWER_BLOCKED: request draft "${focus.title}" (${focus.id}) has now used ${focus.intakeToolCalls} non-task tool calls while still unclassified. ` +
+                        `The simple direct-answer budget is ${DIRECT_ANSWER_MAX_INTAKE_TOOLS}; triage_draft outcome "answered" is now refused. ` +
+                        'This is no longer one atomic simple question. Stop researching under the draft and turn the work into a formal plan now: ' +
+                        `task_window {"action":"create","taskId":"${focus.id}","title":"<request title>","subtasks":[<3–7 concrete, separately checkable subtasks each with a real doneWhen>]}. ` +
+                        'Then execute the subtasks in order and record evidence with check. Do not try to dismiss or duplicate away substantive work.\n' +
+                        '</system-reminder>',
+                    }],
+                    source: { kind: SELF_STATE_SOURCE_KIND, form: 'notice', summary: 'Direct-answer scope guard' },
+                  }
+                }
+              }
+            }
             const task = activeTaskForSession(sessionId)
-            if (task === undefined) return null
+            if (task === undefined) return { draftNotice, notice: null }
             const active = activeSubtask(task)
             if (
               active === undefined &&
@@ -4481,16 +5297,19 @@ export function apply(ctx, config = {}) {
               task.kind !== 'scheduled' &&
               task.reviewRequired !== true &&
               task.status !== 'needs_review'
-            ) return null
+            ) return { draftNotice, notice: null }
             task.callsSinceCheck = Math.min((Number(task.callsSinceCheck) || 0) + 1, 999)
             saveState()
-            if (!shouldInjectNotice(task, active)) return null
-            return selfStateNotice(task, active)
+            if (!shouldInjectNotice(task, active)) return { draftNotice, notice: null }
+            return { draftNotice, notice: selfStateNotice(task, active) }
           })
-          if (notice === null) return downstream
+          const notices = [outcome?.draftNotice, outcome?.notice].filter(
+            (item) => item !== null && item !== undefined,
+          )
+          if (notices.length === 0) return downstream
           return {
             ...downstream,
-            additionalContexts: [notice, ...(downstream.additionalContexts ?? [])],
+            additionalContexts: [...notices, ...(downstream.additionalContexts ?? [])],
           }
         } catch (error) {
           console.error('[task-window-popup] self-state injection failed:', error)
@@ -4562,24 +5381,11 @@ export function apply(ctx, config = {}) {
           properties: {
             action: {
               type: 'string',
-              enum: [
-                'list',
-                'create',
-                'update_task',
-                'add_subtask',
-                'remove_subtask',
-                'toggle_subtask',
-                'set_subtask_status',
-                'check',
-                'edit_subtask',
-                'request_confirmation',
-                'set_status',
-                'delete',
-                'clear_all',
-                'seed_demo',
-                'set_notice_frequency',
-              ],
-              description: 'Operation to perform.',
+              enum: [...TOOL_ACTION_NAMES],
+              description:
+                'Operation to perform. Use only one of: ' +
+                TOOL_ACTION_NAMES.join(', ') +
+                '. Never invent action names such as remove_task or delete_task.',
             },
             taskId: { type: 'string', description: 'Task id for task-scoped actions.' },
             requestId: {
@@ -4670,6 +5476,21 @@ export function apply(ctx, config = {}) {
               type: 'string',
               description: 'Optional plan-change note; check increments planRevision when provided.',
             },
+            outcome: {
+              type: 'string',
+              enum: ['merged', 'duplicate', 'answered', 'dismissed'],
+              description:
+                'Outcome for triage_draft. merged requires targetTaskId of another existing non-draft task and atomically appends the original request as a new pending subtask there; duplicate requires the original targetTaskId but adds no work. dismissed closes and hides the draft immediately. answered is ONLY a fast-path for one simple, atomic request needing at most 2 non-task tool calls; after more than 2 the call is refused (research, multi-source comparison, comprehensive analyses, progress reports and multi-step deliverables must use create(taskId) with 3-7 subtasks instead). answered never jumps the queue: if it is the earliest unfinished manual item it becomes 待答复 and blocks all task_window actions except list until a normal user-visible answer is delivered; if older manual tasks are unfinished it becomes 排队待答 (replyQueued:true, replyPending:false) and cannot be answered or modified until a dedicated turn-stopping AUTO-CONTINUE handoff arms it in visible list order; completion prose from another task never counts as its answer. Any other non-task tool call after active 待答复 revokes answered and returns the draft to unclassified. On delivery it becomes a visible completed answer record rather than being hidden.',
+            },
+            targetTaskId: {
+              type: 'string',
+              description:
+                'Existing non-draft task in this session that a merged or duplicate request draft belongs to.',
+            },
+            note: {
+              type: 'string',
+              description: 'Short audit note for triage_draft explaining the classification or intended update. For merged, explain how the appended request fits the target.',
+            },
             preset: {
               type: 'string',
               enum: ['low', 'medium', 'normal', 'high', 'off', 'always'],
@@ -4723,7 +5544,7 @@ export function apply(ctx, config = {}) {
               input.sessionId,
             )
           }
-          return applyAction(input.action, input)
+          return applyAction(input.action, input, { source: 'tool' })
         },
       }),
     'task-window-popup: task_window agent tool',

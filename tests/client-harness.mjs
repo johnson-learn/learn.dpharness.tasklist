@@ -1,18 +1,17 @@
 // JSDOM harness for the task-window-popup client regression tests.
-// The React/JSDOM modules are provided by the local review workspace; override
-// TWP_DEPS / TWP_JSDOM when running in another checkout.
+// Uses the repository's devDependencies by default; TWP_DEPS / TWP_JSDOM can
+// point an isolated test runner at another installed React/JSDOM copy.
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-const { JSDOM } = await import(
-  process.env.TWP_JSDOM
-  || 'file:///E:/deepseek_harness/temp/react-ssr-test/node_modules/jsdom/lib/api.js'
-)
-
-const DEPS = process.env.TWP_DEPS || 'E:\\deepseek_harness\\temp\\react-ssr-test\\node_modules'
-const depsRequire = createRequire(path.join(DEPS, 'noop.cjs'))
+const { JSDOM } = process.env.TWP_JSDOM
+  ? await import(process.env.TWP_JSDOM)
+  : await import('jsdom')
+const depsRequire = process.env.TWP_DEPS
+  ? createRequire(path.join(process.env.TWP_DEPS, 'noop.cjs'))
+  : createRequire(import.meta.url)
 const React = depsRequire('react')
 const SNAPSHOT = process.env.TWP_CLIENT
   ? pathToFileURL(path.resolve(process.env.TWP_CLIENT)).href

@@ -1,0 +1,39 @@
+name: Regression Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index.js'
+      - 'client.js'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'locale/**'
+      - 'tests/**'
+      - '.github/workflows/test.yml'
+  pull_request:
+    paths:
+      - 'index.js'
+      - 'client.js'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'locale/**'
+      - 'tests/**'
+      - '.github/workflows/test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test

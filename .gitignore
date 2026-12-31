@@ -1,0 +1,4 @@
+node_modules/
+*.tgz
+task-window-popup.zip
+task-window-popup.zip.sha256

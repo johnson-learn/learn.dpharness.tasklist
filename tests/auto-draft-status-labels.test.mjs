@@ -15,6 +15,20 @@ const queuedDraft = task(SID, 'T-draft-queued', '这条消息在排队', {
   status: 'pending',
   updatedAt: 1100,
 })
+const replyingDraft = task(SID, 'T-draft-replying', '这条消息正在等待可见答复', {
+  autoDraft: true,
+  status: 'in_progress',
+  replyPending: true,
+  triageOutcome: 'answered',
+  updatedAt: 1150,
+})
+const replyQueuedDraft = task(SID, 'T-draft-reply-queued', '这条回答要排在旧任务之后', {
+  autoDraft: true,
+  status: 'pending',
+  replyQueued: true,
+  triageOutcome: 'answered',
+  updatedAt: 1175,
+})
 const real = task(SID, 'T-real', '已有真实任务', {
   status: 'in_progress',
   updatedAt: 1200,
@@ -23,7 +37,7 @@ const state = {
   ok: true,
   sessionId: SID,
   updatedAt: 1200,
-  tasks: [draft, queuedDraft, real],
+  tasks: [draft, queuedDraft, replyingDraft, replyQueuedDraft, real],
   awaiting: [],
   settings: { noticeMode: 'throttled', noticeEvery: 6 },
   currentPreset: 'normal',
@@ -45,6 +59,8 @@ try {
     ?.querySelector('.twp-inline-status')?.textContent
   assert.equal(statusFor('这条消息要先判断'), '整理中')
   assert.equal(statusFor('这条消息在排队'), '待整理')
+  assert.equal(statusFor('这条消息正在等待可见答复'), '待答复')
+  assert.equal(statusFor('这条回答要排在旧任务之后'), '排队待答')
   assert.equal(statusFor('已有真实任务'), '进行中')
 } catch (error) {
   failed = error
@@ -53,5 +69,5 @@ try {
   if (h && typeof h.unmount === 'function') await h.unmount()
 }
 if (failed) process.exit(1)
-console.log('PASS | autoDraft pending/in_progress show 待整理/整理中; real task stays 进行中')
+console.log('PASS | autoDraft pending/in_progress/replyPending/replyQueued show 待整理/整理中/待答复/排队待答; real task stays 进行中')
 process.exit(0)

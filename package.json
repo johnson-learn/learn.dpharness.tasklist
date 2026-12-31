@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-window-popup",
-  "version": "0.5.5",
+  "version": "0.5.12",
   "type": "module",
   "license": "MIT",
   "author": "johnson-learn",
@@ -22,6 +22,10 @@
   ],
   "engines": {
     "node": ">=20"
+  },
+  "scripts": {
+    "test": "node tests/run-regression.mjs",
+    "test:matrix": "node tests/state-machine-matrix.test.mjs"
   },
   "description": "Task list and agent self-state above the DSH composer. Plan, track, confirm, edit, and clear per-session tasks with a task_window tool; auto-continue can resume unfinished plans using extra model calls. Task data stays local, task text is shared with the model, and evidence is checked only for non-emptiness.",
   "exports": {
@@ -55,5 +59,10 @@
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
+  },
+  "devDependencies": {
+    "jsdom": "24.1.3",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
   }
 }
