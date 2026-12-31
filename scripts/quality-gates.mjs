@@ -64,13 +64,45 @@ function command(file, args, options = {}) {
   if (result.error) throw result.error
   return result
 }
+const TEXT_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.json', '.md', '.yml', '.yaml', '.txt', '.sh', '.html', '.css'])
+const isTextFile = (file) => TEXT_EXTENSIONS.has(path.extname(file).toLowerCase())
+const allRepoFiles = walk(root).map((file) => path.relative(root, file).replaceAll('\\', '/')).sort()
+const textFiles = allRepoFiles.filter(isTextFile)
+function packageGlobToRegExp(pattern) {
+  const escaped = pattern.split('**').map((part) => part.split('*').map((chunk) => chunk.replace(/[|\\{}()[\]^$+?.]/g, '\\$&')).join('[^/]*')).join('.*')
+  return new RegExp(`^${escaped}$`)
+}
 
 try {
+  // 0. Repository hygiene: source/text integrity and accidental secret guards.
+  check(textFiles.length >= 15 && textFiles.includes('index.js') && textFiles.includes('README.md'), 'repository text files are discoverable for hygiene scans')
+  const conflictHits = []
+  const secretPatterns = [
+    ['private key block', new RegExp('-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE ' + 'KEY-----')],
+    ['GitHub classic token', new RegExp('gh' + 'p_[A-Za-z0-9]{36}')],
+    ['GitHub fine-grained token', new RegExp('github' + '_pat_[A-Za-z0-9_]{20,}')],
+    ['AWS access key id', /AKIA[0-9A-Z]{16}/],
+  ]
+  const secretHits = []
+  for (const rel of textFiles) {
+    const text = read(rel)
+    if (/^(?:<{7}|>{7})(?: |$)/m.test(text)) conflictHits.push(rel)
+    for (const [kind, pattern] of secretPatterns) if (pattern.test(text)) secretHits.push(`${rel} (${kind})`)
+  }
+  check(conflictHits.length === 0, `no unresolved merge markers in text files${conflictHits.length ? ': ' + conflictHits.join(', ') : ''}`)
+  check(secretHits.length === 0, `no committed private keys or common access-token literals${secretHits.length ? ': ' + secretHits.join(', ') : ''}`)
+  const forbiddenLocalFiles = allRepoFiles.filter((rel) => {
+    const name = path.posix.basename(rel)
+    return name === '.npmrc' || /^\.env(?:\..+)?$/.test(name) && !/\.(?:example|sample)$/.test(name)
+  })
+  check(forbiddenLocalFiles.length === 0, `no local credential/config files are present${forbiddenLocalFiles.length ? ': ' + forbiddenLocalFiles.join(', ') : ''}`)
+  for (const rel of allRepoFiles.filter((file) => path.extname(file).toLowerCase() === '.json')) {
+    parseJson(read(rel), rel)
+    check(true, `JSON parses: ${rel}`)
+  }
+
   // 1. Syntax: every checked-in JS module must at least parse under the supported Node.
-  const jsFiles = walk(root)
-    .filter((file) => /\.(?:mjs|js|cjs)$/i.test(file))
-    .map((file) => path.relative(root, file).replaceAll('\\', '/'))
-    .sort()
+  const jsFiles = allRepoFiles.filter((file) => /\.(?:mjs|js|cjs)$/i.test(file))
   check(jsFiles.includes('index.js') && jsFiles.includes('client.js'), 'both plugin entry modules are present')
   for (const rel of jsFiles) {
     const result = command(process.execPath, ['--check', path.join(root, rel)])
@@ -100,6 +132,11 @@ try {
   check(pkg.dsh?.bundle?.patch === './cordis.patch.yml' && isFile(pkg.dsh.bundle.patch), 'DSH bundle patch exists')
   check(pkg.dsh?.client?.platform === 'web' && pkg.dsh.client.immediately === true && Array.isArray(pkg.dsh.client.inject) && pkg.dsh.client.inject.length >= 3, 'DSH client entry metadata is complete')
   check(isFile('cordis.patch.yml') && /name:\s*dsh-task-window-popup\b/.test(read('cordis.patch.yml')), 'Cordis patch references the actual package name')
+  check(Array.isArray(pkg.files) && pkg.files.length > 0, 'package.json has an explicit runtime files allowlist')
+  for (const entry of pkg.files ?? []) {
+    check(typeof entry === 'string' && entry.length > 0 && !entry.includes('..') && !path.isAbsolute(entry) && !/^(?:\.?\/)?(?:tests|scripts|\.github|node_modules|\.git)(?:\/|$)/.test(entry), `package files entry stays on runtime allowlist: ${entry}`)
+  }
+  check(pkg.scripts?.check === 'node scripts/quality-gates.mjs' && pkg.scripts?.test === 'node tests/run-regression.mjs', 'checked-in npm scripts expose the quality gate and unified regression runner')
 
   // 3. Localization/parity and documentation assets.
   const en = parseJson(read('locale/en.json'), 'locale/en.json')
@@ -138,6 +175,20 @@ try {
   }
   check(isFile('LICENSE') && /MIT License/.test(read('LICENSE')), 'MIT license text is present')
 
+  // 3b. Regression suite discovery: extensions are welcome, but the mandatory
+  // behavioral suites and matrix guard must remain present and focused/disabled
+  // tests must not silently skip checks.
+  const testFiles = allRepoFiles.filter((rel) => /^tests\/[^/]+\.test\.mjs$/.test(rel))
+  check(testFiles.length >= 25, `regression suite keeps broad discovery (${testFiles.length} test files found)`)
+  for (const rel of [
+    'tests/state-machine-matrix.test.mjs', 'tests/run-regression.mjs',
+    'tests/auto-continue-lifecycle.test.mjs', 'tests/confirmation-dialog-ui.test.mjs',
+    'tests/backup-recovery-safety.test.mjs', 'tests/scheduled-reminder-lifecycle.test.mjs',
+  ]) check(isFile(rel), `mandatory regression entry exists: ${rel}`)
+  check(/readdirSync/.test(read('tests/run-regression.mjs')), 'regression runner auto-discovers new tests without editing the runner')
+  const focusedOrSkipped = testFiles.filter((rel) => /\.(?:only|skip)\s*\(/.test(read(rel)))
+  check(focusedOrSkipped.length === 0, `no focused or skipped test markers${focusedOrSkipped.length ? ': ' + focusedOrSkipped.join(', ') : ''}`)
+
   // 4. Release artifact allowlist: tests/CI tooling and local state never ship.
   // Invoke npm's JS entry through Node itself. Spawning npm.cmd directly from
   // Node is refused on Windows (EINVAL); running the CLI avoids shell quoting.
@@ -156,12 +207,21 @@ try {
   check(reports.length === 1 && reports[0]?.files !== undefined, 'npm pack produced exactly one dry-run report')
   const report = reports[0]
   const packedFiles = report.files.map((entry) => entry.path.replaceAll('\\', '/')).sort()
-  const expectedFiles = [
+  const requiredFiles = [
     'LICENSE', 'README.md', 'client.js', 'cordis.patch.yml', 'docs/DETAIL.md', 'docs/DETAIL.zh.md',
     'docs/preview-2.png', 'docs/preview.png', 'icon.svg', 'index.js', 'locale/en.json', 'locale/zh.json',
     'package.json', 'screenshots.json',
-  ].sort()
-  check(JSON.stringify(packedFiles) === JSON.stringify(expectedFiles), `npm tarball contains exactly the ${expectedFiles.length} intended files`)
+  ]
+  const missingRequired = requiredFiles.filter((file) => !packedFiles.includes(file))
+  check(missingRequired.length === 0, `npm tarball contains every required runtime/doc file${missingRequired.length ? '; missing: ' + missingRequired.join(', ') : ''}`)
+  // Keep the file set extensible: adding a new runtime/doc module is allowed as
+  // long as it is intentionally listed in package.json "files". Lockfiles,
+  // tests, CI scripts and dependencies must still never ship in the tarball.
+  const alwaysIncluded = new Set(['package.json', 'README.md', 'LICENSE'])
+  const fileAllowlist = Array.isArray(pkg.files) ? pkg.files.map((entry) => String(entry).replace(/^\.\//, '').replace(/\/$/, '')) : []
+  const explicitlyAllowed = (file) => alwaysIncluded.has(file) || fileAllowlist.some((entry) => entry.includes('*') ? packageGlobToRegExp(entry).test(file) : file === entry || file.startsWith(entry + '/'))
+  const undeclaredPacked = packedFiles.filter((file) => !explicitlyAllowed(file))
+  check(undeclaredPacked.length === 0, `npm tarball adds no undeclared files${undeclaredPacked.length ? ': ' + undeclaredPacked.join(', ') : ''}`)
   check(!packedFiles.some((file) => /^(?:node_modules|tests|scripts|\.github|\.git)\//.test(file) || /(?:^|\/)\.env/.test(file)), 'npm tarball excludes tests, CI scripts, dependencies and env files')
   check(report.size > 0 && report.size <= 4 * 1024 * 1024 && report.unpackedSize > 0, `npm tarball size is sane: ${report.size} bytes packed / ${report.unpackedSize} bytes unpacked`)
 
@@ -172,10 +232,38 @@ try {
   for (const job of ['test', 'compat-node20', 'test-windows']) {
     check(new RegExp(`^  ${job}:\\s*$`, 'm').test(workflow), `CI job exists: ${job}`)
   }
-  check(/node-version:\s*20\b/.test(workflow) && /node-version:\s*24\b/.test(workflow), 'CI covers Node 20 and Node 24')
-  check(/runs-on:\s*windows-latest\b/.test(workflow), 'CI includes a Windows runner')
-  check((workflow.match(/^\s*- run: npm run check\s*$/gm) ?? []).length === 3, 'all three CI jobs run the repository quality gate')
-  check((workflow.match(/^\s*- run: npm test\s*$/gm) ?? []).length === 3, 'all three CI jobs run the full regression suite')
+  const jobBlocks = new Map()
+  let currentJob = ''
+  for (const line of workflow.split(/\r?\n/)) {
+    const jobMatch = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line)
+    if (jobMatch && !['on', 'jobs'].includes(jobMatch[1])) {
+      currentJob = jobMatch[1]
+      jobBlocks.set(currentJob, [])
+    } else if (/^\S/.test(line)) {
+      currentJob = ''
+    } else if (currentJob) {
+      jobBlocks.get(currentJob).push(line)
+    }
+  }
+  const jobText = (name) => (jobBlocks.get(name) ?? []).join('\n')
+  const expectJob = (name, runner, node) => {
+    const block = jobText(name)
+    check(new RegExp(`^\\s*runs-on:\\s*${runner}\\s*$`, 'm').test(block), `CI job ${name} runs on ${runner}`)
+    check(new RegExp(`^\\s*node-version:\\s*${node}\\s*$`, 'm').test(block), `CI job ${name} uses Node ${node}`)
+    check(/^\s*timeout-minutes:\s*[1-9]\d*\s*$/m.test(block), `CI job ${name} has a timeout`)
+    for (const commandLine of ['npm ci', 'npm run check', 'npm test']) {
+      check(new RegExp(`^\\s*- run: ${commandLine}\\s*$`, 'm').test(block), `CI job ${name} runs: ${commandLine}`)
+    }
+  }
+  expectJob('test', 'ubuntu-latest', '24')
+  expectJob('compat-node20', 'ubuntu-latest', '20')
+  expectJob('test-windows', 'windows-latest', '24')
+  check(/^permissions:\s*\n\s+contents:\s*read\s*$/m.test(workflow), 'CI workflow declares read-only contents permission')
+  check(!/^\s*permissions:\s*write-all\s*$/m.test(workflow) && !/:\s*write(?:-[a-z-]+)?\s*$/m.test(workflow.replace(/^\s*#.*$/gm, '')), 'CI workflow grants no write permissions')
+  check(!/pull_request_target\s*:/.test(workflow) && !/\bsecrets\./.test(workflow), 'PR CI avoids dangerous pull_request_target and secret access')
+  const actionRefs = [...workflow.matchAll(/^\s*(?:-\s+)?uses:\s*([^\s#]+)/gm)].map((match) => match[1])
+  check(actionRefs.length >= 2 && actionRefs.every((ref) => /@(?:\d{40}|v\d+(?:\.\d+)*)$/.test(ref)), 'CI action references are pinned to an explicit version or immutable SHA')
+  check(/\bconcurrency:\s*\n\s+group:/.test(workflow), 'CI has concurrency control for duplicate runs')
 
   console.log(`QUALITY_GATES_PASS checks=${checks}`)
 } catch (error) {
