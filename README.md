@@ -21,7 +21,15 @@
 ## 安装与兼容性
 
 - **兼容范围**：`engines.dsh: "^0.4.0-rc.2"`，当前在 **DeepSeek Harness 0.4.0-rc.2** 上验证；需要 Node.js 20 或更高版本。
-- **安装方式**：DSH → 插件 → 添加插件，选择本插件目录；仓库被 DSH 插件市场收录后，也可直接从市场卡片安装。npm 包名为 `dsh-task-window-popup`（原 `task-window-popup` 已更名为该包名）。
+- **在 DSH 中安装**：DSH → 插件 → 添加插件，选择本插件目录；仓库被 DSH 插件市场收录后，也可直接从市场卡片安装。插件当前包名为 `dsh-task-window-popup`（原 `task-window-popup` 已更名为该包名）。
+- **从 npmjs 安装或升级（普通用户）**：
+
+  ```bash
+  npm install dsh-task-window-popup@0.5.4
+  ```
+
+  这是公开发布在 npmjs、无需登录的包名，也是插件市场使用的来源。
+- **不要把 GitHub Packages 的 scoped 命令当成普通安装命令**：GitHub Packages 页面自动显示的 `npm install @johnson-learn/dsh-task-window-popup@0.5.4` 只读取 GitHub Packages（`https://npm.pkg.github.com`），使用前必须配置 `@johnson-learn:registry` 并提供带 `read:packages` 权限的 GitHub token；在默认 npmjs 源执行会得到 404。DSH 仍按非 scoped 的 `dsh-task-window-popup` 加载插件，普通安装请使用上一条命令。
 - **无需构建或依赖**：插件没有 npm 依赖和构建步骤，Host 端只使用 Node.js 内置模块。安装目录作为链接使用，安装后请保持目录位置稳定；安装或更新客户端代码后刷新一次 Web 页面。
 
 ## 使用
