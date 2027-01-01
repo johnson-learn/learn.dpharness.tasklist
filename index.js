@@ -5353,16 +5353,18 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(
     () => {
-      const offState = ctx.webServer.register({
-        kind: 'exact',
-        path: `${API_PREFIX}/state`,
-        resource: handleStateResource,
-      })
-      const offAction = ctx.webServer.register({
-        kind: 'exact',
-        path: `${API_PREFIX}/action`,
-        handler: handleActionRoute,
-      })
+const offState = ctx.webServer.register({
+kind: 'exact',
+path: `${API_PREFIX}/state`,
+auth: 'required',
+resource: handleStateResource,
+})
+const offAction = ctx.webServer.register({
+kind: 'exact',
+path: `${API_PREFIX}/action`,
+auth: 'required',
+handler: handleActionRoute,
+})
       return () => {
         offState()
         offAction()

@@ -22,7 +22,7 @@
 
 ## 安装与兼容性
 
-- **运行要求**：需要 Node.js 20 或更高版本；插件不限制 DeepSeek Harness 版本，已在 **DeepSeek Harness 0.4.0-rc.2** 与 **0.3.0-rc.4** 上实际加载验证。
+- **运行要求**：需要 Node.js 20 或更高版本；`package.json` 显式声明 `engines.dsh: "^0.3.0-rc.1 || ^0.4.0-rc.2"`，覆盖已在 **DeepSeek Harness 0.4.0-rc.2** 与 **0.3.0-rc.4** 上实际验证的兼容范围，暂不包括尚未验证的 0.5 系列。DSH 按自身 `includePrerelease` 语义校验该范围；遇到新 DSH 版本时应先完成兼容验证再放宽范围。
 - **在 DSH 中安装**：DSH → 插件 → 添加插件，选择本插件目录；仓库被 DSH 插件市场收录后，也可直接从市场卡片安装。插件当前包名为 `dsh-task-window-popup`（原 `task-window-popup` 已更名为该包名）。
 - **命令行安装或升级**：
 
@@ -64,7 +64,7 @@
 
 - **保存位置**：默认保存在当前 DSH profile 的 `plugin-data/task-window-popup/tasks.json`；解析时也兼容 `dataDir`、`DSH_TASK_WINDOW_DATA_DIR`、`DSH_PROFILE_DIR`、真实 profile 路径、`DSH_HOME` 与旧路径 `~/.dsh/task-window-popup`。保存的字段包括任务标题、备注、状态、优先级、子任务标题、完成标准、证据、确认信息、定时轮次历史、幂等账本与通知频率设置。
 - **改名兼容**：npm 包名改为 `dsh-task-window-popup`；为保留已有任务数据，任务数据目录、内部 API 路径、插件行 id 与浏览器本地存储键仍沿用 `task-window-popup`，不是数据丢失或迁移。
-- **读取与发送**：插件在 DSH 进程内读写上述本地文件，客户端通过同源本地接口每秒轮询状态并在无变化时使用 revision 短路。插件本身不发起外部网络请求，也不带遥测。任务标题、备注、完成标准、证据和状态会通过 `task_window` 工具结果、自状态提示与自动续跑提醒进入当前会话上下文，因此会随对话发送给你配置的模型服务商。
+- **读取与发送**：插件在 DSH 进程内读写上述本地文件，客户端通过同源本地接口每秒轮询状态并在无变化时使用 revision 短路。`/task-window-popup/api/state` 与 `/task-window-popup/api/action` 两条路由都显式声明 `auth: "required"`，由 DSH WebServer 的认证准入把关；处理器自身同时拒绝跨站请求并校验请求方法、类型、JSON 与大小。插件本身不发起外部网络请求，也不带遥测。任务标题、备注、完成标准、证据和状态会通过 `task_window` 工具结果、自状态提示与自动续跑提醒进入当前会话上下文，因此会随对话发送给你配置的模型服务商。
 - **额外模型调用与费用**：自动续跑会使用当前会话配置的模型和工具继续执行，每轮最多增加 8 步，可能产生额外 token 消耗和费用。把 `autoContinue` 设为 `false` 可关闭。
 - **停用插件**：停用或移除插件后，任务面板、`task_window` 工具、提示词注入、本地接口与自动续跑都会停止；已有任务文件仍保留在本机，不会因停用而删除。
 
@@ -87,13 +87,14 @@ npm run test:matrix      # 只重跑状态机矩阵并检查固定场景数
 ```
 
 - **修改规则**：任何行为、状态机、接口、客户端交互或兼容性改动都必须同时新增或更新对应回归测试，并在提交前让 `npm run check` 与 `npm test` 全量通过；修 bug 时先补能稳定复现问题的失败用例。
-- **质量门禁**：`scripts/quality-gates.mjs` 只使用 Node.js 内置模块，当前共 139 项检查：所有仓库文本的冲突标记、常见明文密钥/本地凭证文件防护，全部 JSON 可解析，全部 JS/MJS 语法，包名/版本/Node 20+ 边界/零运行时依赖/锁文件完整性，locale 键一致性、Markdown 本地链接与 PNG 预览尺寸，测试自动发现与禁跳过守卫，及 `npm pack --dry-run` 的必需运行时文档文件、未声明文件拦截与体积预算。发布包校验不再锁死精确文件总数：新增功能文件只要按需登记在 `package.json` 的 `files` 并遵守运行时白名单即可，新增测试会自动被 `tests/run-regression.mjs` 发现。CI 校验覆盖 PR/push/manual 触发、三个运行矩阵均执行安装+质量门禁+全量测试、只读最小权限、禁止 `pull_request_target`/测试工作流读取 secrets、action 引用固定到明确版本/不可变 SHA、超时与并发取消。测试数据只写入系统临时目录。
+- **质量门禁**：`scripts/quality-gates.mjs` 只使用 Node.js 内置模块，当前共 141 项检查：所有仓库文本的冲突标记、常见明文密钥/本地凭证文件防护，全部 JSON 可解析，全部 JS/MJS 语法，包名/版本/Node 20+ 边界/DSH 兼容范围/零运行时依赖/锁文件完整性，locale 键一致性、Markdown 本地链接与 PNG 预览尺寸，测试自动发现与禁跳过守卫，及 `npm pack --dry-run` 的必需运行时文档文件、未声明文件拦截与体积预算。发布包校验不再锁死精确文件总数：新增功能文件只要按需登记在 `package.json` 的 `files` 并遵守运行时白名单即可，新增测试会自动被 `tests/run-regression.mjs` 发现。CI 校验覆盖 PR/push/manual 触发、三个运行矩阵均执行安装+质量门禁+全量测试、只读最小权限、禁止 `pull_request_target`/测试工作流读取 secrets、action 引用固定到明确版本/不可变 SHA、超时与并发取消。测试数据只写入系统临时目录。
 - **矩阵护栏**：`tests/state-machine-matrix.test.mjs` 是可独立用 `node` 运行的正式仓库测试，不再依赖临时目录或外部绝对路径；它要求场景总数为 537 且标签唯一，少跑或重名都会失败。覆盖不同创建来源/间隔/重放与删除持有者、前置和后置任务状态、待复核队列、排队问答的交叉矩阵。
 - **CI**：`.github/workflows/test.yml` 在推送到 `main`、任意 Pull Request 和手动触发时运行三个并行任务：`test`（Ubuntu / Node 24）、`compat-node20`（Ubuntu / Node 20）和 `test-windows`（Windows / Node 24）；每个任务都执行 `npm ci`、`npm run check`、`npm test`。`main` 分支保护把这三项设为必需检查、要求经 PR、禁止管理员绕过红灯合并、强制推送与删除。发布工作流仍只在版本标签或手动触发时运行，普通提交或 PR 不会发布 npm 包或 GitHub Release。
 - 浏览器交互测试使用锁定的 `jsdom`、`react`、`react-dom` devDependencies；隔离环境仍可用 `TWP_JSDOM`、`TWP_DEPS` 覆盖。全部测试使用临时数据目录，不应指向真实 DSH profile。
 
 ## 验证
 
+- 0.5.14 路由准入与 DSH 版本契约加固：两条本地 HTTP 路由 `/task-window-popup/api/state`（resource）和 `/task-window-popup/api/action`（handler）均显式声明 `auth: "required"`，由 DSH WebServer 认证准入，同时保留处理器内的跨站、来源、非同源及输入边界检查；这是对既有默认安全策略的显式化，不改变正常同源使用的 API 路径或数据格式。`package.json` 与锁文件恢复并固定 `engines.dsh: "^0.3.0-rc.1 || ^0.4.0-rc.2"`，依据 DSH 真实 `semver.satisfies(..., { includePrerelease: true })` 语义覆盖 0.3.0-rc.4、0.4.0-rc.2 等已验证系列并暂缓未验证的 0.5 系列。`tests/http-boundary-security.test.mjs` 新增显式路由准入断言（4 个场景），新增 `tests/dsh-engine-contract.test.mjs` 校验包元数据与兼容矩阵；`npm run check` 增为 141 项，Windows 与 WSL 全部 30 个测试文件通过。
 - 回归与 CI 门禁扩充（未发布）：围绕用户可观察行为新增四组回归——`tests/auto-continue-lifecycle.test.mjs` 验证最多 8 次自动续跑、新轮重置、确认/已完成/关闭开关边界；`tests/confirmation-dialog-ui.test.mjs` 用真实 React/JSDOM 点击验证确认框默认项、禁用项、自定义输入校验/提交、稍后处理以及五种结果载荷；`tests/backup-recovery-safety.test.mjs` 验证主文件损坏从 `.bak` 恢复并保留损坏副本、主文件丢失恢复、双副本损坏时拒绝覆盖并保留证据，以及恢复后再次重启的持久性；`tests/scheduled-reminder-lifecycle.test.mjs` 验证单个/批量定时提醒的持久任务、同 occurrence 幂等、下一轮归档与自动收尾转待复核、按 schedule 独立滚动以及人类粘贴伪提醒不会污染调度状态。`scripts/quality-gates.mjs` 从 86 项扩展至 139 项，新增仓库文本/明文凭证、JSON 完整性、测试可发现与禁跳过守卫、可扩展的发布包白名单校验（新增运行时文件只要登记到 `package.json.files` 即可，不再锁死精确文件数）以及 workflow 权限/危险触发器/action 引用/超时/并发校验。全量 29 个测试文件（含 537 组矩阵）通过；未改变运行时任务逻辑，不发布新包。
 - CI 扩充第一轮：新增 `scripts/quality-gates.mjs` 和 `npm run check`，将语法、元数据/锁文件、locale、文档/预览图、发布包白名单和 CI 矩阵固化为本地与 CI 共同门禁；新增 `tests/http-boundary-security.test.mjs` 覆盖同源成功、跨站读写拒绝、非法方法/媒体类型/JSON/超限请求及原子性，新增 `tests/persistence-isolation.test.mjs` 覆盖 Unicode/emoji/类标记文本跨磁盘重启往返、跨会话全动作拒绝与 `clear_all` 隔离。CI 扩展至 Ubuntu Node24/Node20 与 Windows Node24，当时共 25 个测试文件与 537 组矩阵；未改变运行时任务逻辑，不发布新包。
 - 0.5.13 插件市场展示名统一为 `dsh-task-window-popup`（市场条目的 `name` 使用裸显示名，仓库 URL、release 资产路径、运行时内部命名空间和数据目录保持兼容不变）；市场中英文描述及插件 locale 同步加入检索关键词“任务列表、工作流程、任务窗口、任务编辑”，npm 元数据补充 `task-window`、`workflow`、`task-editing` 关键词与英文检索描述。本版本不改变任务状态机或 UI 行为；Windows 与 WSL 全量回归（含 537 场景状态机矩阵）及包校验通过。

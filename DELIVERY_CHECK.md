@@ -1,6 +1,8 @@
-# 任务弹窗插件交付验收报告 0.5.13
+# 任务弹窗插件交付验收报告 0.5.14
 
-> **当前版本增量（0.5.13，2026-12-31）**：统一插件市场展示名与检索关键词。市场条目 `name` 改为 `dsh-task-window-popup`（裸显示名不绑定 GitHub 仓库路径；仓库 URL、Release 资产 URL、npm 包名和运行时数据目录保持兼容不变），中英文市场介绍与插件 locale 描述同步加入“关键字：任务列表，工作流程，任务窗口，任务编辑”，npm 元数据补充 `task-window`、`workflow`、`task-editing` 关键词及英文检索描述。本版不修改 Host 任务状态机或客户端 UI 行为；全量回归、537 场景矩阵、包元数据与市场条目校验通过后发布补丁版本。
+> **当前版本增量（0.5.14，2027-01-01）**：按用户授权的路线 A 加固路由准入与 DSH 版本契约。`/task-window-popup/api/state` 与 `/task-window-popup/api/action` 均显式声明 `auth: "required"`，继续由 DSH WebServer 认证准入并保留原有同源/输入校验；`package.json`/锁文件显式声明 `engines.dsh: "^0.3.0-rc.1 || ^0.4.0-rc.2"`，匹配 DSH 实际 `includePrerelease: true` 语义，覆盖已验证的 0.3.0-rc.4、0.4.0-rc.2 等 0.3/0.4 系列，未验证的 0.5 系列暂不宣称兼容。新增 `tests/dsh-engine-contract.test.mjs`，扩充 `tests/http-boundary-security.test.mjs` 显式准入断言，`quality-gates` 增为 141 项；不改变任务状态机、客户端 UI 或内部 API 路径。Windows/WSL 全部 30 个测试文件通过；本版为安全与兼容性加固，将发布补丁版本并请市场复核移除告警。
+>
+> **0.5.13 历史增量（2026-12-31）**：统一插件市场展示名与检索关键词。市场条目 `name` 改为 `dsh-task-window-popup`（裸显示名不绑定 GitHub 仓库路径；仓库 URL、Release 资产 URL、npm 包名和运行时数据目录保持兼容不变），中英文市场介绍与插件 locale 描述同步加入“关键字：任务列表，工作流程，任务窗口，任务编辑”，npm 元数据补充 `task-window`、`workflow`、`task-editing` 关键词及英文检索描述。本版不修改 Host 任务状态机或客户端 UI 行为；全量回归、537 场景矩阵、包元数据与市场条目校验通过后发布补丁版本。
 >
 > **0.5.12 历史增量（2026-12-31）**：修复探针矩阵发现的 `needs_review` 队列接续缺陷，并完成回归资产正式入库。`needs_review` 是仍需继续处理/复核的欠账，不是暂停或完成；旧 `promoteQueuedTask` 和 `promoteQueuedCandidate` 只允许 `pending`，因此当前持有者被删除或完成后，较早的 `needs_review` 手工任务（仍有待开始子任务）不会被恢复，后面的普通 `pending` 任务反而会越过它。现在 `promoteQueuedTask` 接受非 parked、非 scheduled 且仍有待办的手工 `needs_review`，并在 `ensureActiveSubtask` 失败时恢复原状态；`promoteQueuedCandidate` 在不放宽 parked/scheduled 排除的前提下接纳这类复核任务。新增 `tests/needs-review-queue.test.mjs` 三个回归场景（holder 删除后接续、holder 完成后较早复核任务优先、scheduled review 不自动唤醒）。
 >
@@ -35,7 +37,7 @@
 > **0.4.8 历史增量**：修复任务弹窗默认折叠与多进程状态覆盖。首次显示已完成的子任务或待复核任务时默认展开，同时保留用户手动折叠状态；宿主 index.js 增加跨进程锁（`${dataFile}.lock`）、事务内重载磁盘最新状态与写回，两个 Host 实例交替创建/修改任务均不丢失，并保留损坏主档从 `.bak` 恢复的路径。新增 `tests/preview-default-expanded.test.mjs`、`tests/concurrent-state-merge.test.mjs`。本文件下方为 0.3.14 历史复核报告，保留作审计记录。
 
 - 插件：`dsh-task-window-popup`（内部插件行 id 与数据目录仍沿用 `task-window-popup`）
-- 版本：`0.5.13`（下方 0.3.14 及更早为历史复核记录）
+- 版本：`0.5.14`（下方 0.3.14 及更早为历史复核记录）
 - 目标环境：DSH `>=0.2.2-rc.5 <0.5.0`；实测 `0.4.0-rc.1` / Desktop profile
 - 结论：**0.3.13 复评报告（`_eval/twp-1301-review-report.md`，1 个 P2 新回归）已闭环，且该回归在冻结的 0.3.13 快照上会变红。** 全量回归 `run-all-suites.mjs`：**TOTAL 41, PASSED 41, FAILED 0**。
 - 报告同时确认上一轮两条修复（表单 attempt 代次、旧账本未知字段按 null 跳过）均成立，与本次复核一致。

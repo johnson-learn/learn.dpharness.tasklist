@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-window-popup",
-  "version": "0.5.13",
+  "version": "0.5.14",
   "type": "module",
   "license": "MIT",
   "author": "johnson-learn",
@@ -24,7 +24,8 @@
     "productivity"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=20",
+    "dsh": "^0.3.0-rc.1 || ^0.4.0-rc.2"
   },
   "scripts": {
     "check": "node scripts/quality-gates.mjs",

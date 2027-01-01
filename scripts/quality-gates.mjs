@@ -115,6 +115,7 @@ try {
   check(pkg.name === 'dsh-task-window-popup', 'package name is dsh-task-window-popup')
   check(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/.test(pkg.version), `package version is valid semver: ${pkg.version}`)
   check(pkg.type === 'module' && pkg.engines?.node === '>=20', 'ESM and the declared Node >=20 floor are unchanged')
+  check(pkg.engines?.dsh === '^0.3.0-rc.1 || ^0.4.0-rc.2', 'DSH compatibility range covers tested 0.3.0-rc.4 and 0.4.0-rc.2 while excluding untested minor lines')
   check(Object.keys(pkg.dependencies ?? {}).length === 0, 'no runtime npm dependencies are bundled')
   const deps = Object.entries(pkg.devDependencies ?? {})
   check(deps.length > 0 && deps.every(([, version]) => /^\d+\.\d+\.\d+$/.test(version)), 'devDependencies are pinned to exact versions')
