@@ -43,6 +43,8 @@ async function fresh(label) {
   const stateRoute = allRoutes.find((entry) => entry.path.endsWith('/state'))
   assert.ok(actionRoute?.handler, 'action route must be registered')
   assert.ok(stateRoute?.resource, 'state resource must be registered')
+  assert.equal(actionRoute.auth, 'required', 'action route must explicitly require authenticated WebServer admission')
+  assert.equal(stateRoute.auth, 'required', 'state route must explicitly require authenticated WebServer admission')
   return { call, sid, dataDir, actionRoute, stateRoute }
 }
 
@@ -91,6 +93,14 @@ try {
   const id = r.createdTaskId
   let before = JSON.stringify((await t.call({ action: 'list' })).tasks)
   assert.ok(before.includes('HTTP 边界验证任务'))
+
+  current = 'both HTTP routes explicitly opt into authenticated admission'
+  assert.equal(t.actionRoute.auth, 'required')
+  assert.equal(t.stateRoute.auth, 'required')
+  assert.equal(typeof t.actionRoute.handler, 'function')
+  assert.equal(typeof t.stateRoute.resource, 'function')
+  passed += 1
+  console.log('PASS | state and action routes explicitly declare auth: required alongside origin and input checks')
 
   current = 'cross-site action and state requests are refused'
   let res = await requestAction(t, {
